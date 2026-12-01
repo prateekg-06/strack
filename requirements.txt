@@ -1,0 +1,13 @@
+pandas
+numpy
+pyarrow
+lightgbm
+scikit-learn
+pyyaml
+pydantic
+pytest
+pytest-cov
+ruff
+mypy
+streamlit
+folium
