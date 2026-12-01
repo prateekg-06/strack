@@ -9,6 +9,7 @@ stage1:
 stage2:
   quantiles: [0.1, 0.5, 0.9]
   min_history_days: 14      # below this, use baseline
+  stale_range_widened: true
   features: [hour, weekday, speed_kmh, stops_remaining, segment_mean_tt, weather_code, current_delay_s]
 stage3:
   pickup_window_min: 5      # +/- minutes around scheduled time
@@ -20,6 +21,17 @@ stage3:
   escalate_delay_min: 20
 stage4:
   safety_reasons: [breakdown_suspected, safety]
+external_context:
+  weather_source: simulator_per_day_table
+  traffic_source: observed_segment_speed_vs_historical_segment_median
 stage5:
   languages: [en, hi]
   llm_enabled: false
+evaluation:
+  timezone_utc: UTC
+  display_timezone: Asia/Kolkata
+  split_by: day
+  train_fraction: 0.60
+  validation_fraction: 0.20
+  test_fraction: 0.20
+  seed: 42

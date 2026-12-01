@@ -1,13 +1,13 @@
 # Bug v2 Architecture
 
-All stages read and write one shared **StatusRecord** per (bus_id, stop_id). Stages are chained, but Stage 4 also reads Stage 1 signals directly and Stage 3 reads child status from BTrack.
+All stages read and write one shared **StatusRecord** per (bus_id, stop_id). Stages are chained, but Stage 4 also reads Stage 1 signals directly and Stage 3 reads child status from BTrack. Alert history is external state in `AlertHistory`; `ParentContext` and `ExternalContext` are separate inputs and are not added to `StatusRecord`.
 
 ```mermaid
 flowchart TD
     GPS[GPS pings + route + stops] --> S1[Stage 1 Trust]
     S1 -->|Fresh location + state| S2[Stage 2 Predict]
     S1 -->|signals: long stop, off-route, offline| S4[Stage 4 Explain]
-    S2 -->|ETA p10/p50/p90| S3[Stage 3 Decide]
+    S2 -->|ETA p10/p50/p90 or no ETA| S3[Stage 3 Decide]
     CHILD[Child boarding status from BTrack] --> S3
     MODE[Morning/afternoon mode + pickup window] --> S3
     S3 -->|action + next update time| S4
@@ -25,10 +25,10 @@ flowchart TD
 | Stage | Input | Process | Output | Key constraint |
 |---|---|---|---|---|
 | 1 Trust | GPS pings, route, stops | Rules: stale, jump, off-route, long stop, no pings | Location + state: Fresh / Stale / Suspect / Offline | Offline means unknown, never late |
-| 2 Predict | Fresh location, time, weather, speed, stops left, segment history | Baseline vs LightGBM quantile (p10/p50/p90) | ETA range per stop | Skip non-Fresh data. Baseline fallback. Must beat baseline |
-| 3 Decide | ETA range, pickup window, child status, mode, alert history | p_late = share of ETA range beyond window; thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Escalation by fixed rules only. No pickup alert if child already boarded |
-| 4 Explain | Stage 1 signals, route, weather/traffic, human note | Rules suggest a cause; first alert says "cause being checked", then upgrades | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
-| 5 Communicate | StatusRecord, parent's stop and child | Templates for alerts; LLM only for Q&A and Hindi/English wording | Message | Verifier checks every time/number. Mismatch means template |
+| 2 Predict | Fresh/Stale/Suspect/Offline state, last Fresh ping, scheduled arrival, current delay, weather, speed, stops left, segment history | Baseline vs LightGBM quantile (p10/p50/p90) | ETA range per stop | Fresh: model or baseline. Stale: widened baseline. Suspect/Offline: no ETA |
+| 3 Decide | ETA range, pickup window, child status, mode, alert history | Piecewise-linear CDF to calculate p_late; fixed thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Escalation by fixed rules only. No pickup alert if child already boarded |
+| 4 Explain | Stage 1 signals, route, weather/traffic, ExternalContext human note | Rules suggest a cause; first alert says "cause being checked", then upgrades | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
+| 5 Communicate | StatusRecord, ParentContext (child_id, stop_id, language) | Templates for alerts; LLM only for Q&A and Hindi/English wording | Message | Verifier checks every time/number. Mismatch means template |
 
 ## What each stage fixes that the previous cannot
 - Trust: raw GPS cannot be believed.
@@ -41,16 +41,45 @@ flowchart TD
 | If this breaks | Parent sees |
 |---|---|
 | Stage 1 returns Offline | "We lost the bus signal, checking now" |
-| Stage 2 fails | Scheduled time plus last known delay |
+| Stage 2 fails or lacks sufficient history | Scheduled time plus last known Fresh delay |
+| Stage 1 returns Stale | Baseline ETA range with "last updated X min ago"; heads_up only |
+| Stage 1 returns Suspect | "Status unknown" and no ETA |
 | Stage 4 gets no confirmation | "Cause being checked" |
 | Stage 5 verifier fails | Plain template message |
+
+## Status and time contracts
+- All `datetime` values in `StatusRecord` are timezone-aware UTC internally. Naive datetimes are rejected.
+- Display datetimes in `Asia/Kolkata`; do not change stored values.
+- `scheduled_arrival` is the route stop scheduled arrival.
+- `current_delay_s` is the delay measured at the last Fresh ping.
+- `offline_s` is `now - last_ping_ts`; it is `None` while there is no usable elapsed-since-ping value.
+- Offline begins at 300 seconds of silence. Escalation at 600 seconds is measured from `last_ping_ts`, not as 600 seconds after entering Offline state.
+- A Fresh ping resets `offline_s`; it is included in `StatusRecord` for Stage 3 escalation.
+
+## Baseline and data-state behavior
+- Baseline p50 is `scheduled_arrival + current_delay_s`.
+- Baseline p10/p90 come from empirical actual-minus-predicted error quantiles from the train split, bucketed by stops remaining.
+- Fresh data uses the LightGBM model when enabled and history is sufficient; otherwise it uses baseline.
+- Stale data uses the baseline only, widened in proportion to staleness, and Stage 3 may emit `heads_up` only.
+- Stale wording must include "last updated X min ago".
+- Suspect data emits no ETA and Stage 3 emits `status_unknown`.
+- Offline emits no ETA and Stage 3 emits `status_unknown`.
 
 ## Mode logic (Stage 3)
 - **Morning pickup:** parent waits at the stop. Alert on delay beyond the pickup window. Suppress if child status is `boarded`.
 - **Afternoon drop-off:** parent times their arrival. Alert when ETA to the drop stop shifts materially. Include child status `on_bus` / `dropped`.
 
 ## Escalation rules (fixed, not learned)
-Escalate to dispatcher when any holds: Offline longer than `escalate_offline_s`; delay beyond `escalate_delay_min`; reason class is `safety` or `breakdown_suspected`; child expected `on_bus` but status unknown at the final stop.
+Escalate to dispatcher when any holds: Offline silence longer than `escalate_offline_s`; delay beyond `escalate_delay_min`; reason class is `safety` or `breakdown_suspected`; child expected `on_bus` but status unknown at the final stop.
+
+## External context
+- `AlertHistory` is an in-memory class keyed by `(bus_id, stop_id)`, storing action and timestamp; it is passed to Stage 3.
+- `ExternalContext` supplies weather and human-confirmation inputs to Stage 4.
+- `ParentContext` contains only `child_id`, `stop_id`, and language and is passed to Stage 5.
+- Weather for simulation is read from the simulator's per-day table; real weather will use a real source later.
+- Traffic is derived from observed segment speed versus the historical segment median speed, not simulator internals.
+- A reason is confirmed only when a dispatcher or attendant submits a note through BTrack, or the driver taps while speed is 0.
+- No moving-driver input is required.
 
 ## Non-goals
 Face recognition, live video analysis, boarding hardware, dispatcher app UI, billing.

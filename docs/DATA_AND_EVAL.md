@@ -8,6 +8,9 @@ class StatusRecord:
     stop_id: str
     mode: Literal["morning_pickup", "afternoon_dropoff"]
     ts: datetime                      # time this record was computed
+    scheduled_arrival: datetime
+    current_delay_s: int | None       # delay at the last Fresh ping
+    offline_s: int | None             # now - last_ping_ts
     last_ping_ts: datetime | None
     location: tuple[float, float] | None
     data_state: Literal["fresh", "stale", "suspect", "offline"]
@@ -22,9 +25,32 @@ class StatusRecord:
     child_status: Literal["waiting", "boarded", "on_bus", "dropped", "unknown"]
     action: Literal["none", "heads_up", "delay_alert", "status_unknown", "escalate"]
     next_update_ts: datetime | None
-    reason_code: str | None           # traffic, long_stop, route_change, breakdown_suspected, unknown
+    reason_code: str | None           # traffic, long_stop, route_change, breakdown_suspected, safety, unknown
     reason_source: Literal["auto", "confirmed", "none"]
     message: str | None
+```
+
+All datetimes are timezone-aware UTC internally. Reject naive datetimes with a clear error and convert to
+`Asia/Kolkata` only for display.
+
+```python
+@dataclass
+class AlertHistory:
+    # In-memory state keyed by bus_id + stop_id
+    # stores action and timestamp entries
+    ...
+
+@dataclass
+class ExternalContext:
+    weather_code: int | None
+    traffic_flag: bool
+    human_note: str | None
+
+@dataclass
+class ParentContext:
+    child_id: str
+    stop_id: str
+    language: Literal["en", "hi"]
 ```
 
 ## Ping schema
@@ -35,6 +61,15 @@ class StatusRecord:
 2. **Independent delay injection:** inject incidents (breakdown, road closure, long stop) from a separate random process that is NOT a function of model features. This prevents circular evaluation.
 3. **Real data (if possible):** 2 to 3 routes, a few weeks of pings. Keep separate from simulated data and report separately.
 4. **Split by day, never by ping:** train / validation / test by date to avoid leakage.
+
+## Baseline and timezone rules
+- Split chronological train/validation/test boundaries are 60% / 20% / 20% of unique days, by date, with seed `42`.
+- Baseline p50 = scheduled arrival + delay measured at the last Fresh ping.
+- Baseline p10/p90 use empirical actual-minus-predicted error quantiles on train data only, bucketed by stops remaining.
+- Stale ranges are baseline ranges widened in proportion to staleness.
+- Suspect and Offline records have no ETA.
+- Build `p_late` from a piecewise-linear CDF through `(eta_p10, 0.1)`, `(eta_p50, 0.5)`, and `(eta_p90, 0.9)`.
+- Extrapolate linearly in both tails and clip CDF values to `[0, 1]`; set `p_late = 1 - CDF(window_end)`.
 
 ## Metrics
 | Stage | Metric | Target (hypothesis) |
