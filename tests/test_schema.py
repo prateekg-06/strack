@@ -1,6 +1,6 @@
 """Tests for shared schema contracts."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -28,10 +28,10 @@ def test_status_record_rejects_naive_datetime() -> None:
             stop_id="stop-1",
             mode="morning_pickup",
             ts=now,
-            scheduled_arrival=datetime(2026, 1, 1, 8, 10, tzinfo=timezone.utc),
+            scheduled_arrival=datetime(2026, 1, 1, 8, 10, tzinfo=UTC),
             current_delay_s=0,
             offline_s=None,
-            last_ping_ts=datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc),
+            last_ping_ts=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
             location=(1.0, 2.0),
             data_state="fresh",
             signals=[],
@@ -39,8 +39,8 @@ def test_status_record_rejects_naive_datetime() -> None:
             eta_p50=None,
             eta_p90=None,
             eta_source="none",
-            window_start=datetime(2026, 1, 1, 8, 5, tzinfo=timezone.utc),
-            window_end=datetime(2026, 1, 1, 8, 15, tzinfo=timezone.utc),
+            window_start=datetime(2026, 1, 1, 8, 5, tzinfo=UTC),
+            window_end=datetime(2026, 1, 1, 8, 15, tzinfo=UTC),
             p_late=None,
             child_status="waiting",
             action="none",
@@ -52,7 +52,7 @@ def test_status_record_rejects_naive_datetime() -> None:
 
 
 def test_status_record_normalizes_aware_datetimes_to_utc() -> None:
-    utc = timezone.utc
+    utc = UTC
     record = StatusRecord(
         bus_id="bus-1",
         stop_id="stop-1",
@@ -87,8 +87,8 @@ def test_status_record_normalizes_aware_datetimes_to_utc() -> None:
 
 def test_alert_history_records_and_gets_last_alert() -> None:
     history = AlertHistory()
-    first = datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc)
-    second = datetime(2026, 1, 1, 8, 10, tzinfo=timezone.utc)
+    first = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    second = datetime(2026, 1, 1, 8, 10, tzinfo=UTC)
 
     history.record_alert("bus-1", "stop-1", "heads_up", first)
     history.record_alert("bus-1", "stop-1", "delay_alert", second)

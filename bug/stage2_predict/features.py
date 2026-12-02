@@ -1,6 +1,6 @@
 """Feature preparation for Stage 2."""
 
-from typing import Iterable
+from collections.abc import Iterable
 
 
 def build_features(rows: Iterable[object], feature_names: Iterable[str]) -> object:

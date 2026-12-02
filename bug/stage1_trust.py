@@ -1,8 +1,8 @@
 """Stage 1: GPS trust assessment."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable
 
 from bug.config import BugConfig
 from bug.schema import DataState, Ping

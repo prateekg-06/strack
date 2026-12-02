@@ -1,7 +1,7 @@
 """Stage 2 baseline ETA prediction."""
 
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Iterable
 
 
 def split_by_day(

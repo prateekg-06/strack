@@ -1,9 +1,8 @@
 """Shared data contracts for the Bug pipeline."""
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
-
 
 DataState = Literal["fresh", "stale", "suspect", "offline"]
 Action = Literal["none", "heads_up", "delay_alert", "status_unknown", "escalate"]
@@ -21,7 +20,7 @@ def require_utc(value: datetime | None, field_name: str) -> datetime | None:
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} must be timezone-aware (UTC)")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 @dataclass

@@ -1,6 +1,6 @@
 """LightGBM quantile ETA model."""
 
-from typing import Iterable
+from collections.abc import Iterable
 
 
 def train_model(

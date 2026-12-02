@@ -1,7 +1,7 @@
 """End-to-end Bug pipeline."""
 
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Iterable
 
 from bug.config import BugConfig
 from bug.schema import ChildStatus, StatusRecord
