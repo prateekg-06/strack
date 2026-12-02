@@ -1,0 +1,66 @@
+"""Tests for typed Bug configuration loading."""
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from bug.config import load_config
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_load_valid_config() -> None:
+    config = load_config(PROJECT_ROOT / "config" / "bug_config.yaml")
+
+    assert config.stage1.offline_after_s == 300
+    assert config.stage3.p_late_heads_up < config.stage3.p_late_alert
+    assert (
+        config.stage1.stale_after_s
+        < config.stage1.offline_after_s
+        < config.stage3.escalate_offline_s
+    )
+
+
+def test_missing_key_fails_loudly(tmp_path: Path) -> None:
+    raw = yaml.safe_load((PROJECT_ROOT / "config" / "bug_config.yaml").read_text(encoding="utf-8"))
+    del raw["stage1"]["offline_after_s"]
+    path = tmp_path / "bug_config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(KeyError, match=r"stage1\.offline_after_s"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda raw: raw["stage3"].update(
+                p_late_heads_up=0.7,
+                p_late_alert=0.6,
+            ),
+            "p_late_heads_up",
+        ),
+        (
+            lambda raw: raw["stage1"].update(
+                stale_after_s=300,
+                offline_after_s=300,
+            ),
+            "stale_after_s",
+        ),
+    ],
+)
+def test_bad_threshold_order(
+    tmp_path: Path,
+    mutate: object,
+    message: str,
+) -> None:
+    raw = yaml.safe_load((PROJECT_ROOT / "config" / "bug_config.yaml").read_text(encoding="utf-8"))
+    mutate(raw)  # type: ignore[operator]
+    path = tmp_path / "bug_config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
