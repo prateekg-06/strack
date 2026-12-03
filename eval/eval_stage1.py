@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import numpy as np
-
 from bug.config import load_config
 from eval.stage1_eval_data import candidate_positions, load_test_runs
-from eval.stage1_eval_metrics import run_clean_trials, run_fault_trials
+from eval.stage1_eval_metrics import (
+    build_confusion_matrix,
+    rng_for,
+    run_clean_trials,
+    run_fault_trials,
+)
 from eval.stage1_eval_report import print_results
 
 
@@ -26,10 +29,9 @@ def run(
     if not positions:
         raise ValueError("Held-out test data has no eligible ping positions")
 
-    rng = np.random.default_rng(seed)
-    metrics, confusion = run_fault_trials(runs, positions, config, rng)
-    clean_counts, clean_confusion = run_clean_trials(runs, positions, config, rng)
-    confusion.update(clean_confusion)
+    metrics, off_route_false_negatives = run_fault_trials(runs, positions, config, seed)
+    clean_counts = run_clean_trials(runs, positions, config, rng_for(seed, "clean"))
+    confusion = build_confusion_matrix(metrics, clean_counts)
     print_results(
         seed,
         test_dates,
@@ -37,6 +39,7 @@ def run(
         metrics,
         clean_counts,
         confusion,
+        off_route_false_negatives,
         report_path,
     )
 

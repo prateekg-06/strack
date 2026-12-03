@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import Counter
 from collections.abc import Sequence
@@ -20,7 +21,11 @@ from eval.stage1_eval_data import (
     FaultName,
     RunData,
 )
-from eval.stage1_eval_injection import evaluate_fault_case, nominal_positive
+from eval.stage1_eval_injection import FaultOutcome, evaluate_fault_case
+
+CLEAR_ABOVE_RATIO = 1.3
+CLEAR_BELOW_RATIO = 0.7
+OFF_ROUTE_FN_SAMPLES = 10
 
 
 class Counts:
@@ -31,17 +36,34 @@ class Counts:
         self.false_positive = 0
         self.true_negative = 0
         self.false_negative = 0
+        self.clear_positive_detected = 0
+        self.clear_positive_total = 0
+        self.clear_negative_detected = 0
+        self.clear_negative_total = 0
 
-    def add(self, expected: bool, detected: bool) -> None:
+    def add(self, outcome: FaultOutcome) -> None:
         """Add one labeled evaluation case."""
-        if expected and detected:
+        if outcome.positive and outcome.detected:
             self.true_positive += 1
-        elif expected:
+        elif outcome.positive:
             self.false_negative += 1
-        elif detected:
+        elif outcome.detected:
             self.false_positive += 1
         else:
             self.true_negative += 1
+        if outcome.positive and outcome.magnitude_ratio >= CLEAR_ABOVE_RATIO:
+            self.clear_positive_total += 1
+            self.clear_positive_detected += outcome.detected
+        if not outcome.positive and outcome.magnitude_ratio <= CLEAR_BELOW_RATIO:
+            self.clear_negative_total += 1
+            self.clear_negative_detected += outcome.detected
+
+
+def rng_for(seed: int, stream_name: str) -> np.random.Generator:
+    """Derive a deterministic, independent stream from seed and stream name."""
+    digest = hashlib.sha256(f"{seed}:{stream_name}".encode()).digest()
+    stream_seed = int.from_bytes(digest[:8], byteorder="big")
+    return np.random.default_rng(stream_seed)
 
 
 def wilson_interval(
@@ -68,25 +90,33 @@ def run_fault_trials(
     runs: Sequence[RunData],
     candidates: Sequence[tuple[int, int]],
     cfg: BugConfig,
-    rng: np.random.Generator,
-) -> tuple[dict[FaultName, Counts], Counter[tuple[DataState, DataState]]]:
+    seed: int,
+) -> tuple[dict[FaultName, Counts], list[FaultOutcome]]:
     """Run 400 randomized fault/control cases per fault type."""
     metrics = {fault: Counts() for fault in FAULT_NAMES}
-    confusion: Counter[tuple[DataState, DataState]] = Counter()
+    off_route_false_negatives: list[FaultOutcome] = []
     repetitions = TRIALS_PER_FAULT // len(MAGNITUDES)
     if repetitions * len(MAGNITUDES) != TRIALS_PER_FAULT:
         raise ValueError("Trial count must be divisible by the number of magnitude bands")
     schedule = np.repeat(np.asarray(MAGNITUDES, dtype=float), repetitions)
 
     for fault in FAULT_NAMES:
+        rng = rng_for(seed, fault)
         for nominal_magnitude in rng.permutation(schedule):
             run_index, position = candidates[int(rng.integers(len(candidates)))]
-            expected, predicted, detected = evaluate_fault_case(
+            outcome = evaluate_fault_case(
                 fault, runs[run_index], position, float(nominal_magnitude), cfg, rng
             )
-            metrics[fault].add(nominal_positive(float(nominal_magnitude)), detected)
-            confusion[(expected, predicted)] += 1
-    return metrics, confusion
+            metrics[fault].add(outcome)
+            if (
+                fault == "off_route"
+                and outcome.positive
+                and not outcome.detected
+                and outcome.reason is not None
+                and len(off_route_false_negatives) < OFF_ROUTE_FN_SAMPLES
+            ):
+                off_route_false_negatives.append(outcome)
+    return metrics, off_route_false_negatives
 
 
 def run_clean_trials(
@@ -94,18 +124,44 @@ def run_clean_trials(
     candidates: Sequence[tuple[int, int]],
     cfg: BugConfig,
     rng: np.random.Generator,
-) -> tuple[Counter[DataState], Counter[tuple[DataState, DataState]]]:
+) -> Counter[DataState]:
     """Measure state outputs on sampled simulator pings without eval injections."""
     counts: Counter[DataState] = Counter()
-    confusion: Counter[tuple[DataState, DataState]] = Counter()
     for _ in range(CLEAN_SAMPLE_COUNT):
         run_index, position = candidates[int(rng.integers(len(candidates)))]
         run = runs[run_index]
         prefix = run.pings[: position + 1]
         result = assess(prefix, run.route, run.stops, prefix[-1].ts + timedelta(seconds=1), cfg)
         counts[result.data_state] += 1
-        confusion[("fresh", result.data_state)] += 1
-    return counts, confusion
+    return counts
+
+
+def build_confusion_matrix(
+    metrics: dict[FaultName, Counts],
+    clean_counts: Counter[DataState],
+) -> Counter[tuple[DataState, DataState]]:
+    """Build detector-attributed state confusion counts that reconcile with fault metrics.
+
+    Injected cases use the detector for their fault type: a detected fault maps to
+    its corresponding state, otherwise to fresh. Clean cases retain Stage 1's
+    actual output state.
+    """
+    targets: dict[FaultName, DataState] = {
+        "stale_gap": "stale",
+        "jump": "suspect",
+        "off_route": "suspect",
+        "offline": "offline",
+    }
+    matrix: Counter[tuple[DataState, DataState]] = Counter()
+    for fault, counts in metrics.items():
+        target_state = targets[fault]
+        matrix[(target_state, target_state)] += counts.true_positive
+        matrix[(target_state, "fresh")] += counts.false_negative
+        matrix[("fresh", target_state)] += counts.false_positive
+        matrix[("fresh", "fresh")] += counts.true_negative
+    for predicted_state, count in clean_counts.items():
+        matrix[("fresh", predicted_state)] += count
+    return matrix
 
 
 def format_interval(interval: tuple[float, float] | None) -> str:
