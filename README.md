@@ -44,7 +44,7 @@ docs/           architecture, data/eval spec, prompts
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pytest
-python -m sim.simulator --routes 3 --days 60 --out data/sim
+python -m sim.simulator --routes 3 --days 60 --out data/sim --seed 42
 python -m eval.run_all --data data/sim
 python -m bug.demo --replay data/sim/sample_day.parquet
 ```

@@ -35,3 +35,57 @@ evaluation:
   validation_fraction: 0.20
   test_fraction: 0.20
   seed: 42
+
+simulation:
+  start_date: "2025-01-06"
+  timezone: Asia/Kolkata
+  ping_interval_s: 10
+  stop_count_min: 8
+  stop_count_max: 15
+  start_lat: 12.9716
+  start_lon: 77.5946
+  route_lat_spacing_deg: 0.06
+  route_lon_spacing_deg: 0.08
+  route_initial_bearing_deg: [45, 135]
+  route_turn_angle_deg: 18
+  segment_length_km_min: 0.6
+  segment_length_km_max: 1.4
+  base_speed_kmh: 28
+  speed_variation: 0.2
+  scheduled_dwell_s: 60
+  dwell_min_s: 30
+  dwell_max_s: 90
+  gps_accuracy_min_m: 3
+  gps_accuracy_max_m: 15
+  gps_noise_scale: 0.5
+  departures:
+    morning_pickup: "07:00"
+    afternoon_dropoff: "14:30"
+  traffic_periods:
+    - start_hour: 6
+      end_hour: 10
+      multiplier: 1.4
+    - start_hour: 10
+      end_hour: 16
+      multiplier: 1.05
+    - start_hour: 16
+      end_hour: 20
+      multiplier: 1.25
+  default_traffic_multiplier: 1.0
+  weather:
+    codes: [0, 1, 2, 3, 4]
+    weights: [0.45, 0.25, 0.16, 0.08, 0.06]
+  dropouts:
+    probability_per_run: 0.3
+    min_duration_s: 330
+    max_duration_s: 600
+  gps_jumps:
+    probability_per_run: 0.08
+    min_m: 2000
+    max_m: 4000
+  incidents:
+    probability_per_run: 0.12
+    durations_s:
+      long_stop: [300, 900]
+      road_closure: [300, 1200]
+      breakdown: [600, 1800]
