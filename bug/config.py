@@ -23,6 +23,7 @@ class Stage2Config:
     min_history_days: int
     stale_range_widened: bool
     features: list[str]
+    stop_radius_m: float
     use_model: bool = False
 
 
@@ -90,6 +91,7 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
         min_history_days=_required_int(stage2, "min_history_days", "stage2"),
         stale_range_widened=_required_bool(stage2, "stale_range_widened", "stage2"),
         features=_required_string_list(stage2, "features", "stage2"),
+        stop_radius_m=_required_float(stage2, "stop_radius_m", "stage2"),
         use_model=bool(stage2.get("use_model", False)),
     )
     stage3_config = Stage3Config(

@@ -10,6 +10,7 @@ stage2:
   quantiles: [0.1, 0.5, 0.9]
   min_history_days: 14      # below this, use baseline
   stale_range_widened: true
+  stop_radius_m: 75
   features: [hour, weekday, speed_kmh, stops_remaining, segment_mean_tt, weather_code, current_delay_s]
 stage3:
   pickup_window_min: 5      # +/- minutes around scheduled time

@@ -169,7 +169,9 @@ def test_nonpositive_generation_counts_are_rejected(routes: int, days: int) -> N
         generate_data(routes, days, seed=1, config_path=CONFIG_PATH)
 
 
-def test_route_and_stop_parquet_files_are_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_route_and_stop_parquet_files_are_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
@@ -234,7 +236,11 @@ def test_pings_and_arrivals_match_pre_extension_output() -> None:
     }
 
     for table_name, (row_count, digest) in expected.items():
-        table = tables[table_name].sort_values(list(tables[table_name].columns)).reset_index(drop=True)
+        table = (
+            tables[table_name]
+            .sort_values(list(tables[table_name].columns))
+            .reset_index(drop=True)
+        )
         payload = table.to_csv(index=False, lineterminator="\n").encode("utf-8")
         assert len(table) == row_count
         assert hashlib.sha256(payload).hexdigest() == digest
