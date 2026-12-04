@@ -2,11 +2,19 @@
 
 from collections import Counter
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
-from eval.stage1_eval_data import select_test_days
-from eval.stage1_eval_injection import FaultOutcome, is_positive_magnitude
+from bug.config import load_config
+from bug.schema import DataState
+from eval.stage1_eval_data import FaultName, select_test_days
+from eval.stage1_eval_injection import (
+    FaultOutcome,
+    _expected_state,
+    _off_route_point,
+    is_positive_magnitude,
+)
 from eval.stage1_eval_metrics import (
     Counts,
     build_confusion_matrix,
@@ -15,6 +23,9 @@ from eval.stage1_eval_metrics import (
     rng_for,
     wilson_interval,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
+CFG = load_config(ROOT / "config" / "bug_config.yaml")
 
 
 def test_test_split_uses_chronological_final_fraction() -> None:
@@ -72,13 +83,13 @@ def test_wilson_interval_rejects_invalid_counts() -> None:
 
 
 def test_confusion_matrix_reconciles_with_per_fault_counts() -> None:
-    metrics = {
+    metrics: dict[FaultName, Counts] = {
         "stale_gap": Counts(),
         "jump": Counts(),
         "off_route": Counts(),
         "offline": Counts(),
     }
-    fixtures = {
+    fixtures: dict[FaultName, tuple[int, int, int, int]] = {
         "stale_gap": (3, 1, 2, 4),
         "jump": (5, 2, 3, 1),
         "off_route": (7, 3, 2, 2),
@@ -91,7 +102,9 @@ def test_confusion_matrix_reconciles_with_per_fault_counts() -> None:
         counts.false_negative = fn
         counts.true_negative = tn
 
-    clean = {"fresh": 20, "stale": 2, "suspect": 3, "offline": 1}
+    clean: Counter[DataState] = Counter(
+        {"fresh": 20, "stale": 2, "suspect": 3, "offline": 1}
+    )
     matrix = build_confusion_matrix(metrics, clean)
     expected_cases = sum(sum(values) for values in fixtures.values()) + sum(clean.values())
 
@@ -125,7 +138,7 @@ def test_fault_rng_streams_are_independent_and_repeatable() -> None:
 
 
 def test_raw_matrix_preserves_unrelated_stage1_suspect_output() -> None:
-    outcomes = {
+    outcomes: dict[FaultName, list[FaultOutcome]] = {
         "jump": [
             FaultOutcome(False, False, 0.6, "suspect"),
             FaultOutcome(True, True, 1.4, "suspect"),
@@ -139,6 +152,48 @@ def test_raw_matrix_preserves_unrelated_stage1_suspect_output() -> None:
     assert matrix[("fresh", "suspect")] == 2
     assert matrix[("suspect", "suspect")] == 1
     assert sum(matrix.values()) == 5
+
+
+def test_raw_matrix_uses_state_implied_by_below_threshold_silence() -> None:
+    outcome = FaultOutcome(
+        positive=False,
+        detected=False,
+        magnitude_ratio=0.8,
+        predicted_state="stale",
+        expected_state="stale",
+    )
+
+    outcomes: dict[FaultName, list[FaultOutcome]] = {"offline": [outcome]}
+    matrix = build_raw_confusion_matrix(outcomes, Counter())
+
+    assert matrix[("stale", "stale")] == 1
+    assert matrix[("fresh", "stale")] == 0
+
+
+@pytest.mark.parametrize(
+    ("fault", "magnitude", "expected"),
+    [
+        ("offline", 100, "fresh"),
+        ("offline", 200, "stale"),
+        ("offline", 300, "offline"),
+        ("stale_gap", 100, "fresh"),
+        ("stale_gap", 150, "stale"),
+    ],
+)
+def test_injected_silence_expected_state_respects_stage1_boundaries(
+    fault: FaultName, magnitude: float, expected: DataState
+) -> None:
+    assert _expected_state(fault, magnitude, 10, CFG) == expected
+
+
+def test_off_route_injection_is_perpendicular_to_nearest_straight_segment() -> None:
+    point = (12.0, 77.005)
+    route = [(12.0, 77.0), (12.0, 77.01)]
+
+    injected = _off_route_point(point, route, 200, -1)
+
+    assert injected[0] > point[0]
+    assert injected[1] == pytest.approx(point[1], abs=1e-8)
 
 
 @pytest.mark.parametrize(

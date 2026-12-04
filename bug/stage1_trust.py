@@ -141,11 +141,19 @@ def assess(
 
     previous = ordered[-2] if len(ordered) > 1 else None
     suspect = latest.speed_kmh > cfg.stage1.max_speed_kmh
-    if previous is not None and _distance_m(
-        (previous.lat, previous.lon), (latest.lat, latest.lon)
-    ) > cfg.stage1.max_jump_m:
-        signals.append("jump")
-        suspect = True
+    if previous is not None:
+        elapsed_s = (latest.ts - previous.ts).total_seconds()
+        if elapsed_s > 0:
+            jump_distance_m = _distance_m(
+                (previous.lat, previous.lon), (latest.lat, latest.lon)
+            )
+            implied_speed_kmh = jump_distance_m / elapsed_s * 3.6
+            if (
+                jump_distance_m > cfg.stage1.max_jump_m
+                and implied_speed_kmh > cfg.stage1.max_speed_kmh
+            ):
+                signals.append("jump")
+                suspect = True
 
     if route and _route_distance_m((latest.lat, latest.lon), route) > cfg.stage1.off_route_m:
         signals.append("off_route")

@@ -88,6 +88,56 @@ def test_jump_distance_threshold(distance_m: float, is_jump: bool) -> None:
     assert result.data_state == ("suspect" if is_jump else "fresh")
 
 
+def test_1848_meter_gap_over_580_seconds_is_not_a_jump() -> None:
+    pings = [
+        _ping(0),
+        _ping(580, (ORIGIN[0] + _latitude_offset(1848), ORIGIN[1])),
+    ]
+
+    result = assess(pings, [], [], START + timedelta(seconds=580), CFG)
+
+    assert "jump" not in result.signals
+    assert result.data_state == "fresh"
+
+
+def test_1848_meter_gap_over_10_seconds_is_a_jump() -> None:
+    pings = [
+        _ping(0),
+        _ping(10, (ORIGIN[0] + _latitude_offset(1848), ORIGIN[1])),
+    ]
+
+    result = assess(pings, [], [], START + timedelta(seconds=10), CFG)
+
+    assert "jump" in result.signals
+    assert result.data_state == "suspect"
+
+
+def test_jump_distance_exactly_at_threshold_is_not_a_jump() -> None:
+    pings = [
+        _ping(0),
+        _ping(
+            10,
+            (ORIGIN[0] + _latitude_offset(CFG.stage1.max_jump_m), ORIGIN[1]),
+        ),
+    ]
+
+    result = assess(pings, [], [], START + timedelta(seconds=10), CFG)
+
+    assert "jump" not in result.signals
+
+
+def test_duplicate_timestamps_do_not_divide_by_zero_for_jump_check() -> None:
+    pings = [
+        _ping(0),
+        _ping(0, (ORIGIN[0] + _latitude_offset(CFG.stage1.max_jump_m + 1), ORIGIN[1])),
+    ]
+
+    result = assess(pings, [], [], START, CFG)
+
+    assert "jump" not in result.signals
+    assert result.data_state == "fresh"
+
+
 @pytest.mark.parametrize(
     ("distance_m", "is_off_route"),
     [

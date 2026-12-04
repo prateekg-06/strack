@@ -130,6 +130,77 @@ def _matrix_lines(
     return lines
 
 
+def _end_to_end_lines(
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
+    clean_counts: Counter[DataState],
+) -> list[str]:
+    """Render parent-facing outcomes, control mismatches, and route approximation counts."""
+    lines = [
+        "## How to read this report",
+        "",
+        "[simulated] Attributed recall is deflated by the evaluator's own injected "
+        "position noise, clock skew, and along-route offsets; do not use it as a "
+        "detector-quality claim. The clean false-alarm rate and end-to-end view below "
+        "are the numbers to cite.",
+        "",
+        "## End-to-end view",
+        "",
+        "[simulated] A non-fresh result (stale, suspect, or offline) is counted as "
+        "visible to a parent. Below-threshold control mismatches compare Stage 1's "
+        "actual state against the state implied by the injected quantity, not an "
+        "automatic fresh label.",
+        "",
+        "| Fault | Ratio >=1.3x ending non-fresh | Below-threshold control mismatches |",
+        "|---|---:|---:|",
+    ]
+    for fault in FAULT_NAMES:
+        outcomes = outcomes_by_fault[fault]
+        clear_cases = [item for item in outcomes if item.magnitude_ratio >= CLEAR_ABOVE_RATIO]
+        visible = sum(item.predicted_state != "fresh" for item in clear_cases)
+        controls = [item for item in outcomes if item.magnitude_ratio < 1.0]
+        mismatches = sum(
+            item.expected_state is not None and item.predicted_state != item.expected_state
+            for item in controls
+        )
+        lines.append(
+            f"| [simulated] {fault} | {visible}/{len(clear_cases)} "
+            f"({rate(visible, len(clear_cases))}) | {mismatches}/{len(controls)} "
+            f"({rate(mismatches, len(controls))}) |"
+        )
+
+    clean_total = sum(clean_counts.values())
+    clean_false_alarms = clean_total - clean_counts["fresh"]
+    lines.extend(
+        [
+            "",
+            f"[simulated] Clean-observation false-alarm rate (any non-fresh state): "
+            f"{clean_false_alarms}/{clean_total} "
+            f"({rate(clean_false_alarms, clean_total)}).",
+            "",
+        ]
+    )
+    off_route = outcomes_by_fault["off_route"]
+    positive_off_route = [item for item in off_route if item.magnitude_ratio >= 1.0]
+    route_approximation_misses = sum(
+        item.route_geometry_distance_m is not None
+        and item.route_geometry_distance_m < item.threshold
+        for item in positive_off_route
+    )
+    measured_misses = sum(
+        item.measured_route_distance_m is not None
+        and item.measured_route_distance_m < item.threshold
+        for item in positive_off_route
+    )
+    lines.append(
+        f"[simulated] Of {len(positive_off_route)} positive off-route injections, "
+        f"the route approximation alone measured {route_approximation_misses} below "
+        f"the configured distance threshold; after injected location noise, "
+        f"{measured_misses} measured below threshold."
+    )
+    lines.append("")
+    return lines
+
+
 def _diagnostic_lines(
     outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
     clean_suspects: list[Stage1Observation],
@@ -222,11 +293,6 @@ def _diagnostic_lines(
             item
             for item in differences
             if any(step.startswith("speed=") and ": True " in step for step in item.trace)
-        ]
-        other_signal_cases = [
-            item
-            for item in differences
-            if item.signals and item not in speed_cases
         ]
         causes: Counter[str] = Counter()
         for item in differences:
@@ -324,6 +390,7 @@ def render_report(
         "noise (20% of the relevant distance threshold); stale/offline trials receive "
         "Gaussian clock skew (25% of the time threshold).",
         "",
+        *_end_to_end_lines(outcomes_by_fault, clean_counts),
         "## Fault detection",
         "",
         "| Fault | TP | FP | FN | TN | Precision (95% Wilson CI) | Recall (95% Wilson CI) | "
@@ -370,7 +437,9 @@ def render_report(
             *_matrix_lines(
                 "Raw End-to-End Confusion Matrix",
                 "Rows are expected states; columns are Stage 1's actual returned "
-                "data_state for every injected and clean observation.",
+                "data_state for every injected and clean observation. Below-threshold "
+                "controls use the state implied by the injected quantity (e.g. "
+                "120-300s silence is stale); clean observations are expected fresh.",
                 raw_confusion,
             ),
         ]

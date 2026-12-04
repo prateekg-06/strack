@@ -50,6 +50,9 @@ class FaultOutcome:
     diagnostic_pings: tuple[Ping, ...] = ()
     now: datetime | None = None
     trace: tuple[str, ...] = ()
+    expected_state: DataState | None = None
+    measured_route_distance_m: float | None = None
+    route_geometry_distance_m: float | None = None
 
 
 def is_positive_magnitude(magnitude_ratio: float) -> bool:
@@ -121,18 +124,54 @@ def _off_route_point(
     distance_m: float,
     side: float,
 ) -> tuple[float, float]:
-    """Offset a point away from the local route tangent by the requested distance."""
-    nearest_index = min(
-        range(len(route)),
-        key=lambda index: (route[index][0] - point[0]) ** 2 + (route[index][1] - point[1]) ** 2,
-    )
-    start = route[max(0, nearest_index - 1)]
-    end = route[min(len(route) - 1, nearest_index + 1)]
+    """Offset a point perpendicular to its nearest local route segment."""
     longitude_scale = METERS_PER_DEGREE * math.cos(math.radians(point[0]))
-    dx = (end[1] - start[1]) * longitude_scale
-    dy = (end[0] - start[0]) * METERS_PER_DEGREE
+    nearest_distance = math.inf
+    dx = 0.0
+    dy = 0.0
+    for start, end in zip(route, route[1:], strict=False):
+        ax = (start[1] - point[1]) * longitude_scale
+        ay = (start[0] - point[0]) * METERS_PER_DEGREE
+        bx = (end[1] - point[1]) * longitude_scale
+        by = (end[0] - point[0]) * METERS_PER_DEGREE
+        segment_dx, segment_dy = bx - ax, by - ay
+        length_squared = segment_dx * segment_dx + segment_dy * segment_dy
+        fraction = 0.0 if length_squared == 0 else max(
+            0.0,
+            min(1.0, -(ax * segment_dx + ay * segment_dy) / length_squared),
+        )
+        distance = math.hypot(ax + fraction * segment_dx, ay + fraction * segment_dy)
+        if distance < nearest_distance:
+            nearest_distance = distance
+            dx, dy = segment_dx, segment_dy
     bearing = math.atan2(dx, dy) + side * math.pi / 2
     return _distance_offset(point, distance_m, bearing)
+
+
+def _expected_state(
+    fault: FaultName,
+    magnitude: float,
+    elapsed_s: float,
+    cfg: BugConfig,
+) -> DataState:
+    """Return the state implied by the injected quantity before measurement noise."""
+    if fault in ("stale_gap", "offline"):
+        if magnitude >= cfg.stage1.offline_after_s:
+            return "offline"
+        if magnitude >= cfg.stage1.stale_after_s:
+            return "stale"
+        return "fresh"
+    if fault == "jump":
+        if elapsed_s <= 0:
+            return "fresh"
+        implied_speed_kmh = magnitude / elapsed_s * 3.6
+        if (
+            magnitude > cfg.stage1.max_jump_m
+            and implied_speed_kmh > cfg.stage1.max_speed_kmh
+        ):
+            return "suspect"
+        return "fresh"
+    return "suspect" if magnitude > cfg.stage1.off_route_m else "fresh"
 
 
 def _fault_signal(fault: FaultName, state: DataState, signals: list[str]) -> bool:
@@ -170,9 +209,15 @@ def capture_observation(
     previous = ordered[-2] if len(ordered) > 1 else None
     age_s = (now - latest.ts).total_seconds()
     speed_fired = latest.speed_kmh > cfg.stage1.max_speed_kmh
+    elapsed_s = (latest.ts - previous.ts).total_seconds() if previous is not None else None
     jump_distance_m = (
         _distance_m((previous.lat, previous.lon), (latest.lat, latest.lon))
         if previous is not None
+        else None
+    )
+    implied_speed_kmh = (
+        jump_distance_m / elapsed_s * 3.6
+        if jump_distance_m is not None and elapsed_s is not None and elapsed_s > 0
         else None
     )
     route_distance_m = _route_distance_m((latest.lat, latest.lon), route) if route else None
@@ -184,9 +229,17 @@ def capture_observation(
         f"{speed_fired} (sets suspect without adding a signal)",
     ]
     if jump_distance_m is not None:
+        implied_speed = (
+            f"{implied_speed_kmh:.3f}km/h"
+            if implied_speed_kmh is not None
+            else "undefined"
+        )
         trace.append(
             f"previous-to-latest distance={jump_distance_m:.3f}m > "
-            f"{cfg.stage1.max_jump_m}m: {jump_distance_m > cfg.stage1.max_jump_m}"
+            f"{cfg.stage1.max_jump_m}m: {jump_distance_m > cfg.stage1.max_jump_m}; "
+            f"elapsed={elapsed_s:.3f}s; implied speed={implied_speed} > "
+            f"{cfg.stage1.max_speed_kmh}km/h: "
+            f"{implied_speed_kmh is not None and implied_speed_kmh > cfg.stage1.max_speed_kmh}"
         )
     if route_distance_m is not None:
         trace.append(
@@ -233,6 +286,7 @@ def evaluate_fault_case(
     }[fault]
     magnitude = threshold * multiplier
     measured_distance_m: float | None = None
+    route_geometry_distance_m: float | None = None
     if fault in ("stale_gap", "offline"):
         true_elapsed_s = max(0.0, magnitude)
         clock_skew_s = float(rng.normal(0.0, threshold * CLOCK_NOISE_RATIO))
@@ -249,10 +303,17 @@ def evaluate_fault_case(
             distance_m = magnitude
             side = float(rng.choice((-1.0, 1.0)))
             location = _off_route_point((latest.lat, latest.lon), run.route, distance_m, side)
+            route_geometry_distance_m = _distance_to_route_m(location, run.route)
             location = _location_noise(location, cfg.stage1.off_route_m, rng)
             measured_distance_m = _distance_to_route_m(location, run.route)
         prefix[-1] = _perturb_ping(latest, location)
 
+    elapsed_s = (
+        (prefix[-1].ts - prefix[-2].ts).total_seconds()
+        if len(prefix) > 1
+        else 0.0
+    )
+    expected_state = _expected_state(fault, magnitude, elapsed_s, cfg)
     result = assess(prefix, run.route, run.stops, now, cfg)
     detected = _fault_signal(fault, result.data_state, result.signals)
     observation = capture_observation(
@@ -277,4 +338,7 @@ def evaluate_fault_case(
         diagnostic_pings=observation.pings,
         now=observation.now,
         trace=observation.trace,
+        expected_state=expected_state,
+        measured_route_distance_m=measured_distance_m,
+        route_geometry_distance_m=route_geometry_distance_m,
     )

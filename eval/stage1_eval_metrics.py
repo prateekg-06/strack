@@ -181,7 +181,7 @@ def build_raw_confusion_matrix(
     outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
     clean_counts: Counter[DataState],
 ) -> Counter[tuple[DataState, DataState]]:
-    """Build end-to-end confusion counts from Stage 1's actual returned states."""
+    """Build end-to-end confusion counts against states implied by injected quantities."""
     targets: dict[FaultName, DataState] = {
         "stale_gap": "stale",
         "jump": "suspect",
@@ -191,7 +191,9 @@ def build_raw_confusion_matrix(
     matrix: Counter[tuple[DataState, DataState]] = Counter()
     for fault, outcomes in outcomes_by_fault.items():
         for outcome in outcomes:
-            expected = targets[fault] if outcome.positive else "fresh"
+            expected = outcome.expected_state
+            if expected is None:
+                expected = targets[fault] if outcome.positive else "fresh"
             matrix[(expected, outcome.predicted_state)] += 1
     for predicted_state, count in clean_counts.items():
         matrix[("fresh", predicted_state)] += count
