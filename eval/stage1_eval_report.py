@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
-from bug.schema import DataState
+from bug.schema import DataState, Ping
 from eval.stage1_eval_data import (
     FAULT_NAMES,
     MAGNITUDE_JITTER,
@@ -15,15 +15,262 @@ from eval.stage1_eval_data import (
     TRIALS_PER_FAULT,
     FaultName,
 )
-from eval.stage1_eval_injection import FaultOutcome
+from eval.stage1_eval_injection import FaultOutcome, Stage1Observation
 from eval.stage1_eval_metrics import (
     CLEAR_ABOVE_RATIO,
     CLEAR_BELOW_RATIO,
+    RATIO_BUCKETS,
     Counts,
     format_interval,
     rate,
+    ratio_bucket,
     wilson_interval,
 )
+
+
+def _sample_lines(fault: FaultName, outcomes: list[FaultOutcome], positive: bool) -> list[str]:
+    """Format up to ten false-negative or false-positive samples."""
+    unit = "s" if fault in ("stale_gap", "offline") else "m"
+    errors = [
+        outcome
+        for outcome in outcomes
+        if (outcome.positive and not outcome.detected)
+        if positive
+    ] if positive else [
+        outcome for outcome in outcomes if not outcome.positive and outcome.detected
+    ]
+    label = "FN" if positive else "FP"
+    lines = [
+        f"[simulated] {fault} {label}: {min(10, len(errors))} sample(s) of "
+        f"{len(errors)} total",
+        "| Injected magnitude | Configured threshold | Ratio | Signals | State |",
+        "|---:|---:|---:|---|---|",
+    ]
+    for outcome in errors[:10]:
+        signals = ", ".join(outcome.signals) if outcome.signals else "none"
+        lines.append(
+            f"| [simulated] {outcome.magnitude:.3f}{unit} | "
+            f"{outcome.threshold:.3f}{unit} | {outcome.magnitude_ratio:.3f} | "
+            f"{signals} | {outcome.predicted_state} |"
+        )
+    if not errors:
+        lines.append("| [simulated] none | - | - | - | - |")
+    return lines
+
+
+def _format_ping(ping: Ping) -> str:
+    """Format exact ping values used by the Stage 1 rule trace."""
+    return (
+        f"[simulated] {ping.bus_id} ts={ping.ts.isoformat()} "
+        f"lat={ping.lat:.7f} lon={ping.lon:.7f} speed={ping.speed_kmh:.3f}km/h "
+        f"heading={ping.heading:.3f} accuracy={ping.accuracy_m:.3f}m"
+    )
+
+
+def _anomaly_lines(outcomes_by_fault: dict[FaultName, list[FaultOutcome]]) -> list[str]:
+    """Render exact pings and measured rule traces for far-ratio errors."""
+    anomalies: list[tuple[FaultName, str, FaultOutcome]] = []
+    for fault, outcomes in outcomes_by_fault.items():
+        anomalies.extend(
+            (fault, "FN", outcome)
+            for outcome in outcomes
+            if outcome.positive and not outcome.detected and outcome.magnitude_ratio >= 1.3
+        )
+        anomalies.extend(
+            (fault, "FP", outcome)
+            for outcome in outcomes
+            if not outcome.positive and outcome.detected and outcome.magnitude_ratio <= 0.7
+        )
+    lines = [
+        "## Far-Ratio Error Traces",
+        "",
+        "[simulated] Any FN >=1.3x or FP <=0.7x is treated as a suspected bug. "
+        "The trace compares the exact Stage 1 rule measurements with configured thresholds.",
+        "",
+    ]
+    if not anomalies:
+        lines.append("[simulated] No far-ratio false negatives or false positives occurred.")
+        return lines
+    for fault, label, outcome in anomalies:
+        unit = "s" if fault in ("stale_gap", "offline") else "m"
+        lines.extend(
+            [
+                f"### [simulated] {fault} {label}: magnitude={outcome.magnitude:.3f}{unit}; "
+                f"threshold={outcome.threshold:.3f}{unit}; "
+                f"ratio={outcome.magnitude_ratio:.3f}; state={outcome.predicted_state}; "
+                f"signals={', '.join(outcome.signals) or 'none'}",
+                f"[simulated] now={outcome.now.isoformat() if outcome.now else 'unknown'}; "
+                f"fault rule detected={outcome.detected}",
+            ]
+        )
+        lines.extend(f"[simulated] Rule trace: {step}" for step in outcome.trace)
+        lines.append("[simulated] Exact rule-relevant pings:")
+        lines.extend(_format_ping(ping) for ping in outcome.diagnostic_pings)
+        if outcome.reason:
+            lines.append(f"[simulated] Injection note: {outcome.reason}")
+        lines.append("")
+    return lines
+
+
+def _matrix_lines(
+    heading: str, explanation: str, matrix: Counter[tuple[DataState, DataState]]
+) -> list[str]:
+    """Render one expected-state by predicted-state confusion matrix."""
+    lines = [
+        f"## {heading}",
+        "",
+        f"[simulated] {explanation}",
+        "",
+        "| Expected / Predicted | fresh | stale | suspect | offline |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for expected in STATE_ORDER:
+        cells = [str(matrix[(expected, predicted)]) for predicted in STATE_ORDER]
+        lines.append(f"| [simulated] {expected} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def _diagnostic_lines(
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
+    clean_suspects: list[Stage1Observation],
+) -> list[str]:
+    """Render sample errors, ratio buckets, concentration, and clean suspect traces."""
+    lines = ["## False-Negative and False-Positive Samples", ""]
+    for fault in FAULT_NAMES:
+        outcomes = outcomes_by_fault[fault]
+        lines.extend(_sample_lines(fault, outcomes, positive=True))
+        lines.append("")
+        lines.extend(_sample_lines(fault, outcomes, positive=False))
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Error Histogram by Ratio",
+            "",
+            "[simulated] Buckets are half-open: <0.7, [0.7,0.9), [0.9,1.0), "
+            "[1.0,1.1), [1.1,1.3), and >=1.3.",
+            "",
+            "| Fault | Error | <0.7 | 0.7-0.9 | 0.9-1.0 | 1.0-1.1 | 1.1-1.3 | >=1.3 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    near_total = 0
+    error_total = 0
+    far_fn_total = 0
+    far_fp_total = 0
+    for fault in FAULT_NAMES:
+        outcomes = outcomes_by_fault[fault]
+        for label, cases in (
+            ("FN", [item for item in outcomes if item.positive and not item.detected]),
+            ("FP", [item for item in outcomes if not item.positive and item.detected]),
+        ):
+            histogram = Counter(ratio_bucket(item.magnitude_ratio) for item in cases)
+            lines.append(
+                f"| [simulated] {fault} | {label} | "
+                + " | ".join(str(histogram[bucket]) for bucket in RATIO_BUCKETS)
+                + " |"
+            )
+            error_total += len(cases)
+            near_total += sum(0.9 <= item.magnitude_ratio < 1.1 for item in cases)
+        far_fn_total += sum(
+            item.positive and not item.detected and item.magnitude_ratio >= 1.3
+            for item in outcomes
+        )
+        far_fp_total += sum(
+            not item.positive and item.detected and item.magnitude_ratio <= 0.7
+            for item in outcomes
+        )
+    concentration = "near ratio 1.0" if near_total > error_total / 2 else "outside ratio 0.9-1.1"
+    lines.extend(
+        [
+            "",
+            f"[simulated] Overall assessment: errors concentrate {concentration} "
+            f"({near_total}/{error_total} errors are in [0.9,1.1)); "
+            f"clear far-ratio suspected bugs: {far_fn_total} FN >=1.3x and "
+            f"{far_fp_total} FP <=0.7x. Ten-second ping spacing is relevant to "
+            "time observations; injected clock skew is also shown in the traces. "
+            "Location samples include both injected measurement noise and the "
+            "simulator's GPS noise/jump behavior.",
+            "",
+            *_anomaly_lines(outcomes_by_fault),
+            "",
+            "## Raw Versus Attributed Differences",
+            "",
+            "[simulated] The attributed matrix records only the injected fault's "
+            "detector (hit -> its target state, miss -> fresh). The raw matrix uses "
+            "the complete Stage 1 state, so unrelated speed, jump, off-route, stale, "
+            "or offline rules can move cases into another state.",
+            "",
+            "| Fault | Cases where raw state differs from attributed state | "
+            "Rule/signal causes among differences |",
+            "|---|---:|---|",
+        ]
+    )
+    targets: dict[FaultName, DataState] = {
+        "stale_gap": "stale",
+        "jump": "suspect",
+        "off_route": "suspect",
+        "offline": "offline",
+    }
+    for fault in FAULT_NAMES:
+        differences = [
+            item
+            for item in outcomes_by_fault[fault]
+            if item.predicted_state != (targets[fault] if item.detected else "fresh")
+        ]
+        speed_cases = [
+            item
+            for item in differences
+            if any(step.startswith("speed=") and ": True " in step for step in item.trace)
+        ]
+        other_signal_cases = [
+            item
+            for item in differences
+            if item.signals and item not in speed_cases
+        ]
+        causes: Counter[str] = Counter()
+        for item in differences:
+            if item in speed_cases:
+                causes["speed rule"] += 1
+            elif item.signals:
+                causes.update(item.signals)
+            else:
+                causes["state precedence / no fault signal"] += 1
+        cause_summary = ", ".join(
+            f"{cause}={count}" for cause, count in sorted(causes.items())
+        ) or "none"
+        lines.append(
+            f"| [simulated] {fault} | {len(differences)} | {cause_summary} |"
+        )
+
+    lines.extend(["", "## Clean Suspect Observations", ""])
+    if not clean_suspects:
+        lines.append("[simulated] No clean suspect observations occurred.")
+    for index, observation in enumerate(clean_suspects, start=1):
+        if "jump" in observation.signals:
+            cause = (
+                "consistent with a simulator-native GPS jump: the jump rule fired. "
+                "The simulator does not tag the originating ping, so this is evidence "
+                "of consistency rather than a definitive provenance label."
+            )
+        elif "off_route" in observation.signals:
+            cause = "consistent with route/GPS position noise; see the measured route distance."
+        elif any("speed=" in step and ": True " in step for step in observation.trace):
+            cause = "the speed rule explains this suspect state; GPS noise/jump is not needed."
+        else:
+            cause = "the captured rule trace does not implicate a GPS jump or noise."
+        lines.extend(
+            [
+                f"[simulated] Clean suspect {index}: state={observation.data_state}; "
+                f"signals={', '.join(observation.signals) or 'none'}; explanation: {cause}",
+                f"[simulated] now={observation.now.isoformat()}",
+            ]
+        )
+        lines.extend(f"[simulated] Rule trace: {step}" for step in observation.trace)
+        lines.append("[simulated] Exact rule-relevant pings:")
+        lines.extend(_format_ping(ping) for ping in observation.pings)
+        lines.append("")
+    return lines
 
 
 def _fault_rows(metrics: dict[FaultName, Counts]) -> list[str]:
@@ -55,6 +302,9 @@ def render_report(
     metrics: dict[FaultName, Counts],
     clean_counts: Counter[DataState],
     confusion: Counter[tuple[DataState, DataState]],
+    raw_confusion: Counter[tuple[DataState, DataState]],
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
+    clean_suspects: list[Stage1Observation],
     off_route_false_negatives: list[FaultOutcome],
 ) -> str:
     """Build the complete tagged Markdown evaluation report."""
@@ -102,20 +352,29 @@ def render_report(
     lines.extend(
         [
             "",
-            "## Data-state confusion matrix",
             "",
-            "[simulated] Rows are expected states; columns are detector-attributed states. "
-            "For injected cases, each case's fault-specific detector maps a hit to that "
-            "fault's state and a miss to fresh; this makes the matrix reconcile exactly with "
-            "per-type counts. Clean observations retain Stage 1's actual output state.",
-            "",
-            "| Expected / Predicted | fresh | stale | suspect | offline |",
-            "|---|---:|---:|---:|---:|",
         ]
     )
-    for expected in STATE_ORDER:
-        cells = [str(confusion[(expected, predicted)]) for predicted in STATE_ORDER]
-        lines.append(f"| [simulated] {expected} | " + " | ".join(cells) + " |")
+    lines.extend(
+        _matrix_lines(
+            "Attributed Confusion Matrix",
+            "Rows are expected states; columns use only the injected fault's "
+            "detector (hit -> its target state, miss -> fresh). Clean observations "
+            "retain Stage 1's actual output state.",
+            confusion,
+        )
+    )
+    lines.extend(
+        [
+            "",
+            *_matrix_lines(
+                "Raw End-to-End Confusion Matrix",
+                "Rows are expected states; columns are Stage 1's actual returned "
+                "data_state for every injected and clean observation.",
+                raw_confusion,
+            ),
+        ]
+    )
 
     lines.extend(["", "## Off-route false-negative samples", ""])
     if off_route_false_negatives:
@@ -129,6 +388,8 @@ def render_report(
             lines.append(f"| {outcome.magnitude_ratio:.3f}x | {outcome.reason} |")
     else:
         lines.append("[simulated] No off-route false negatives occurred.")
+
+    lines.extend(["", *_diagnostic_lines(outcomes_by_fault, clean_suspects)])
 
     lines.extend(
         [
@@ -161,6 +422,9 @@ def print_results(
     metrics: dict[FaultName, Counts],
     clean_counts: Counter[DataState],
     confusion: Counter[tuple[DataState, DataState]],
+    raw_confusion: Counter[tuple[DataState, DataState]],
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
+    clean_suspects: list[Stage1Observation],
     off_route_false_negatives: list[FaultOutcome],
     report_path: str | Path,
 ) -> None:
@@ -220,9 +484,13 @@ def print_results(
         metrics,
         clean_counts,
         confusion,
+        raw_confusion,
+        outcomes_by_fault,
+        clean_suspects,
         off_route_false_negatives,
     )
     destination = Path(report_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(report, encoding="utf-8")
+    print(report)
     print(f"[simulated] Wrote report: {destination}")

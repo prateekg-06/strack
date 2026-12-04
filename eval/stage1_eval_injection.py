@@ -5,13 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import numpy as np
 
 from bug.config import BugConfig
 from bug.schema import DataState, Ping
-from bug.stage1_trust import assess
+from bug.stage1_trust import _distance_m, _route_distance_m, assess
 from eval.stage1_eval_data import (
     MAGNITUDE_JITTER,
     FaultName,
@@ -25,6 +25,17 @@ CLOCK_NOISE_RATIO = 0.25
 
 
 @dataclass(frozen=True)
+class Stage1Observation:
+    """Captured Stage 1 output and the exact pings relevant to its rules."""
+
+    data_state: DataState
+    signals: tuple[str, ...]
+    pings: tuple[Ping, ...]
+    now: datetime
+    trace: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class FaultOutcome:
     """Actual injected magnitude and detector response for one labeled case."""
 
@@ -33,6 +44,12 @@ class FaultOutcome:
     magnitude_ratio: float
     predicted_state: DataState
     reason: str | None = None
+    magnitude: float = 0.0
+    threshold: float = 1.0
+    signals: tuple[str, ...] = ()
+    diagnostic_pings: tuple[Ping, ...] = ()
+    now: datetime | None = None
+    trace: tuple[str, ...] = ()
 
 
 def is_positive_magnitude(magnitude_ratio: float) -> bool:
@@ -139,6 +156,61 @@ def _perturb_ping(ping: Ping, location: tuple[float, float]) -> Ping:
     )
 
 
+def capture_observation(
+    pings: Sequence[Ping],
+    route: Sequence[tuple[float, float]],
+    now: datetime,
+    cfg: BugConfig,
+    state: DataState,
+    signals: Sequence[str],
+) -> Stage1Observation:
+    """Capture Stage 1 measurements and the pings needed to explain its output."""
+    ordered = sorted(pings, key=lambda ping: ping.ts)
+    latest = ordered[-1]
+    previous = ordered[-2] if len(ordered) > 1 else None
+    age_s = (now - latest.ts).total_seconds()
+    speed_fired = latest.speed_kmh > cfg.stage1.max_speed_kmh
+    jump_distance_m = (
+        _distance_m((previous.lat, previous.lon), (latest.lat, latest.lon))
+        if previous is not None
+        else None
+    )
+    route_distance_m = _route_distance_m((latest.lat, latest.lon), route) if route else None
+    trace = [
+        f"age={age_s:.3f}s; stale if >= {cfg.stage1.stale_after_s}s: "
+        f"{age_s >= cfg.stage1.stale_after_s}; offline if >= "
+        f"{cfg.stage1.offline_after_s}s: {age_s >= cfg.stage1.offline_after_s}",
+        f"speed={latest.speed_kmh:.3f}km/h > {cfg.stage1.max_speed_kmh}km/h: "
+        f"{speed_fired} (sets suspect without adding a signal)",
+    ]
+    if jump_distance_m is not None:
+        trace.append(
+            f"previous-to-latest distance={jump_distance_m:.3f}m > "
+            f"{cfg.stage1.max_jump_m}m: {jump_distance_m > cfg.stage1.max_jump_m}"
+        )
+    if route_distance_m is not None:
+        trace.append(
+            f"latest-to-route distance={route_distance_m:.3f}m > "
+            f"{cfg.stage1.off_route_m}m: {route_distance_m > cfg.stage1.off_route_m}"
+        )
+    trace.append(f"long_stop signal: {'long_stop' in signals}")
+
+    relevant_indices = set(range(max(0, len(ordered) - 2), len(ordered)))
+    last_moving_index = max(
+        (index for index, ping in enumerate(ordered) if ping.speed_kmh != 0),
+        default=-1,
+    )
+    relevant_indices.update(range(last_moving_index + 1, len(ordered)))
+    diagnostic_pings = tuple(ordered[index] for index in sorted(relevant_indices))
+    return Stage1Observation(
+        state,
+        tuple(signals),
+        diagnostic_pings,
+        now,
+        tuple(trace),
+    )
+
+
 def evaluate_fault_case(
     fault: FaultName,
     run: RunData,
@@ -153,24 +225,28 @@ def evaluate_fault_case(
     multiplier = nominal_magnitude * float(
         rng.uniform(1 - MAGNITUDE_JITTER, 1 + MAGNITUDE_JITTER)
     )
+    threshold = {
+        "stale_gap": cfg.stage1.stale_after_s,
+        "jump": cfg.stage1.max_jump_m,
+        "off_route": cfg.stage1.off_route_m,
+        "offline": cfg.stage1.offline_after_s,
+    }[fault]
+    magnitude = threshold * multiplier
     measured_distance_m: float | None = None
     if fault in ("stale_gap", "offline"):
-        threshold = (
-            cfg.stage1.stale_after_s if fault == "stale_gap" else cfg.stage1.offline_after_s
-        )
-        true_elapsed_s = max(0.0, threshold * multiplier)
+        true_elapsed_s = max(0.0, magnitude)
         clock_skew_s = float(rng.normal(0.0, threshold * CLOCK_NOISE_RATIO))
         prefix = _clock_skew_prefix(prefix, clock_skew_s)
         now = latest.ts + timedelta(seconds=true_elapsed_s)
     else:
         now = latest.ts + timedelta(seconds=1)
         if fault == "jump":
-            distance_m = cfg.stage1.max_jump_m * multiplier
+            distance_m = magnitude
             bearing = float(rng.uniform(0, math.tau))
             location = _distance_offset((prefix[-2].lat, prefix[-2].lon), distance_m, bearing)
             location = _location_noise(location, cfg.stage1.max_jump_m, rng)
         else:
-            distance_m = cfg.stage1.off_route_m * multiplier
+            distance_m = magnitude
             side = float(rng.choice((-1.0, 1.0)))
             location = _off_route_point((latest.lat, latest.lon), run.route, distance_m, side)
             location = _location_noise(location, cfg.stage1.off_route_m, rng)
@@ -179,6 +255,9 @@ def evaluate_fault_case(
 
     result = assess(prefix, run.route, run.stops, now, cfg)
     detected = _fault_signal(fault, result.data_state, result.signals)
+    observation = capture_observation(
+        prefix, run.route, now, cfg, result.data_state, result.signals
+    )
     reason = None
     if fault == "off_route" and not detected:
         assert measured_distance_m is not None
@@ -192,4 +271,10 @@ def evaluate_fault_case(
         magnitude_ratio=multiplier,
         predicted_state=result.data_state,
         reason=reason,
+        magnitude=magnitude,
+        threshold=float(threshold),
+        signals=observation.signals,
+        diagnostic_pings=observation.pings,
+        now=observation.now,
+        trace=observation.trace,
     )

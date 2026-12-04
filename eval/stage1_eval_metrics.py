@@ -21,11 +21,17 @@ from eval.stage1_eval_data import (
     FaultName,
     RunData,
 )
-from eval.stage1_eval_injection import FaultOutcome, evaluate_fault_case
+from eval.stage1_eval_injection import (
+    FaultOutcome,
+    Stage1Observation,
+    capture_observation,
+    evaluate_fault_case,
+)
 
 CLEAR_ABOVE_RATIO = 1.3
 CLEAR_BELOW_RATIO = 0.7
 OFF_ROUTE_FN_SAMPLES = 10
+RATIO_BUCKETS = ("<0.7", "0.7-0.9", "0.9-1.0", "1.0-1.1", "1.1-1.3", ">=1.3")
 
 
 class Counts:
@@ -91,10 +97,12 @@ def run_fault_trials(
     candidates: Sequence[tuple[int, int]],
     cfg: BugConfig,
     seed: int,
-) -> tuple[dict[FaultName, Counts], list[FaultOutcome]]:
+) -> tuple[dict[FaultName, Counts], dict[FaultName, list[FaultOutcome]]]:
     """Run 400 randomized fault/control cases per fault type."""
     metrics = {fault: Counts() for fault in FAULT_NAMES}
-    off_route_false_negatives: list[FaultOutcome] = []
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]] = {
+        fault: [] for fault in FAULT_NAMES
+    }
     repetitions = TRIALS_PER_FAULT // len(MAGNITUDES)
     if repetitions * len(MAGNITUDES) != TRIALS_PER_FAULT:
         raise ValueError("Trial count must be divisible by the number of magnitude bands")
@@ -108,15 +116,8 @@ def run_fault_trials(
                 fault, runs[run_index], position, float(nominal_magnitude), cfg, rng
             )
             metrics[fault].add(outcome)
-            if (
-                fault == "off_route"
-                and outcome.positive
-                and not outcome.detected
-                and outcome.reason is not None
-                and len(off_route_false_negatives) < OFF_ROUTE_FN_SAMPLES
-            ):
-                off_route_false_negatives.append(outcome)
-    return metrics, off_route_false_negatives
+            outcomes_by_fault[fault].append(outcome)
+    return metrics, outcomes_by_fault
 
 
 def run_clean_trials(
@@ -124,16 +125,28 @@ def run_clean_trials(
     candidates: Sequence[tuple[int, int]],
     cfg: BugConfig,
     rng: np.random.Generator,
-) -> Counter[DataState]:
+) -> tuple[Counter[DataState], list[Stage1Observation]]:
     """Measure state outputs on sampled simulator pings without eval injections."""
     counts: Counter[DataState] = Counter()
+    suspect_observations: list[Stage1Observation] = []
     for _ in range(CLEAN_SAMPLE_COUNT):
         run_index, position = candidates[int(rng.integers(len(candidates)))]
         run = runs[run_index]
         prefix = run.pings[: position + 1]
         result = assess(prefix, run.route, run.stops, prefix[-1].ts + timedelta(seconds=1), cfg)
         counts[result.data_state] += 1
-    return counts
+        if result.data_state == "suspect":
+            suspect_observations.append(
+                capture_observation(
+                    prefix,
+                    run.route,
+                    prefix[-1].ts + timedelta(seconds=1),
+                    cfg,
+                    result.data_state,
+                    result.signals,
+                )
+            )
+    return counts, suspect_observations
 
 
 def build_confusion_matrix(
@@ -162,6 +175,42 @@ def build_confusion_matrix(
     for predicted_state, count in clean_counts.items():
         matrix[("fresh", predicted_state)] += count
     return matrix
+
+
+def build_raw_confusion_matrix(
+    outcomes_by_fault: dict[FaultName, list[FaultOutcome]],
+    clean_counts: Counter[DataState],
+) -> Counter[tuple[DataState, DataState]]:
+    """Build end-to-end confusion counts from Stage 1's actual returned states."""
+    targets: dict[FaultName, DataState] = {
+        "stale_gap": "stale",
+        "jump": "suspect",
+        "off_route": "suspect",
+        "offline": "offline",
+    }
+    matrix: Counter[tuple[DataState, DataState]] = Counter()
+    for fault, outcomes in outcomes_by_fault.items():
+        for outcome in outcomes:
+            expected = targets[fault] if outcome.positive else "fresh"
+            matrix[(expected, outcome.predicted_state)] += 1
+    for predicted_state, count in clean_counts.items():
+        matrix[("fresh", predicted_state)] += count
+    return matrix
+
+
+def ratio_bucket(ratio: float) -> str:
+    """Return the requested half-open injected-magnitude ratio bucket."""
+    if ratio < 0.7:
+        return "<0.7"
+    if ratio < 0.9:
+        return "0.7-0.9"
+    if ratio < 1.0:
+        return "0.9-1.0"
+    if ratio < 1.1:
+        return "1.0-1.1"
+    if ratio < 1.3:
+        return "1.1-1.3"
+    return ">=1.3"
 
 
 def format_interval(interval: tuple[float, float] | None) -> str:

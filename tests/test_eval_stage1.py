@@ -1,5 +1,6 @@
 """Tests for held-out Stage 1 evaluation helpers."""
 
+from collections import Counter
 from datetime import date, timedelta
 
 import pytest
@@ -9,6 +10,8 @@ from eval.stage1_eval_injection import FaultOutcome, is_positive_magnitude
 from eval.stage1_eval_metrics import (
     Counts,
     build_confusion_matrix,
+    build_raw_confusion_matrix,
+    ratio_bucket,
     rng_for,
     wilson_interval,
 )
@@ -119,3 +122,35 @@ def test_fault_rng_streams_are_independent_and_repeatable() -> None:
 
     assert (first == again).all()
     assert not (first == other_fault).all()
+
+
+def test_raw_matrix_preserves_unrelated_stage1_suspect_output() -> None:
+    outcomes = {
+        "jump": [
+            FaultOutcome(False, False, 0.6, "suspect"),
+            FaultOutcome(True, True, 1.4, "suspect"),
+        ]
+    }
+    matrix = build_raw_confusion_matrix(
+        outcomes,
+        Counter({"fresh": 2, "suspect": 1}),
+    )
+
+    assert matrix[("fresh", "suspect")] == 2
+    assert matrix[("suspect", "suspect")] == 1
+    assert sum(matrix.values()) == 5
+
+
+@pytest.mark.parametrize(
+    ("ratio", "expected"),
+    [
+        (0.699, "<0.7"),
+        (0.7, "0.7-0.9"),
+        (0.9, "0.9-1.0"),
+        (1.0, "1.0-1.1"),
+        (1.1, "1.1-1.3"),
+        (1.3, ">=1.3"),
+    ],
+)
+def test_ratio_bucket_boundaries(ratio: float, expected: str) -> None:
+    assert ratio_bucket(ratio) == expected

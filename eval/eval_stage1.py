@@ -9,6 +9,7 @@ from bug.config import load_config
 from eval.stage1_eval_data import candidate_positions, load_test_runs
 from eval.stage1_eval_metrics import (
     build_confusion_matrix,
+    build_raw_confusion_matrix,
     rng_for,
     run_clean_trials,
     run_fault_trials,
@@ -29,9 +30,17 @@ def run(
     if not positions:
         raise ValueError("Held-out test data has no eligible ping positions")
 
-    metrics, off_route_false_negatives = run_fault_trials(runs, positions, config, seed)
-    clean_counts = run_clean_trials(runs, positions, config, rng_for(seed, "clean"))
+    metrics, outcomes_by_fault = run_fault_trials(runs, positions, config, seed)
+    clean_counts, clean_suspects = run_clean_trials(
+        runs, positions, config, rng_for(seed, "clean")
+    )
     confusion = build_confusion_matrix(metrics, clean_counts)
+    raw_confusion = build_raw_confusion_matrix(outcomes_by_fault, clean_counts)
+    off_route_false_negatives = [
+        outcome
+        for outcome in outcomes_by_fault["off_route"]
+        if outcome.positive and not outcome.detected
+    ][:10]
     print_results(
         seed,
         test_dates,
@@ -39,6 +48,9 @@ def run(
         metrics,
         clean_counts,
         confusion,
+        raw_confusion,
+        outcomes_by_fault,
+        clean_suspects,
         off_route_false_negatives,
         report_path,
     )
