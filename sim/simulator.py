@@ -401,6 +401,39 @@ def generate_data(
     config = _load_config(config_path)
     route_rng = np.random.default_rng(np.random.SeedSequence([seed, 7]))
     route_geometries = [_make_route(index, route_rng, config) for index in range(routes)]
+    route_rows: list[dict[str, Any]] = []
+    stop_rows: list[dict[str, Any]] = []
+    for route_index, route in enumerate(route_geometries):
+        route_id = f"route_{route_index + 1:03d}"
+        for point_index, (lat, lon) in enumerate(route):
+            route_rows.append(
+                {
+                    "route_id": route_id,
+                    "point_index": point_index,
+                    "lat": lat,
+                    "lon": lon,
+                }
+            )
+        cumulative_offset_s = 0.0
+        for stop_index, (lat, lon) in enumerate(route):
+            if stop_index:
+                start = route[stop_index - 1]
+                travel_s = (
+                    _distance_km(start, (lat, lon))
+                    / config.base_speed_kmh
+                    * 3600
+                )
+                cumulative_offset_s += travel_s + config.scheduled_dwell_s
+            stop_rows.append(
+                {
+                    "route_id": route_id,
+                    "stop_id": f"{route_id}_stop_{stop_index + 1:02d}",
+                    "stop_sequence": stop_index + 1,
+                    "lat": lat,
+                    "lon": lon,
+                    "scheduled_offset_s": int(round(cumulative_offset_s)),
+                }
+            )
     ping_rows: list[dict[str, Any]] = []
     arrival_rows: list[dict[str, Any]] = []
     incident_rows: list[dict[str, Any]] = []
@@ -437,6 +470,14 @@ def generate_data(
                     first_day_pings.extend(pings)
 
     schemas = {
+        "routes": (
+            route_rows,
+            ["route_id", "point_index", "lat", "lon"],
+        ),
+        "stops": (
+            stop_rows,
+            ["route_id", "stop_id", "stop_sequence", "lat", "lon", "scheduled_offset_s"],
+        ),
         "pings": (ping_rows, ["bus_id", "ts", "lat", "lon", "speed_kmh", "heading", "accuracy_m"]),
         "arrivals": (
             arrival_rows,

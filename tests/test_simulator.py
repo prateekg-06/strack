@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import sys
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -165,3 +167,74 @@ def test_stop_counts_and_parquet_schemas_match_contract() -> None:
 def test_nonpositive_generation_counts_are_rejected(routes: int, days: int) -> None:
     with pytest.raises(ValueError, match="positive"):
         generate_data(routes, days, seed=1, config_path=CONFIG_PATH)
+
+
+def test_route_and_stop_parquet_files_are_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simulator",
+            "--routes",
+            "2",
+            "--days",
+            "1",
+            "--seed",
+            "42",
+            "--config",
+            str(CONFIG_PATH),
+            "--out",
+            str(tmp_path),
+        ],
+    )
+
+    from sim.simulator import main
+
+    main()
+
+    assert (tmp_path / "routes.parquet").is_file()
+    assert (tmp_path / "stops.parquet").is_file()
+
+    routes = pd.read_parquet(tmp_path / "routes.parquet")
+    stops = pd.read_parquet(tmp_path / "stops.parquet")
+    arrivals = pd.read_parquet(tmp_path / "arrivals.parquet")
+
+    assert list(routes.columns) == ["route_id", "point_index", "lat", "lon"]
+    assert list(stops.columns) == [
+        "route_id",
+        "stop_id",
+        "stop_sequence",
+        "lat",
+        "lon",
+        "scheduled_offset_s",
+    ]
+    assert set(arrivals["stop_id"]).issubset(set(stops["stop_id"]))
+
+
+def test_new_tables_and_existing_tables_match_same_seed_bytes(tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    from sim.simulator import generate_data
+
+    for output in (first, second):
+        output.mkdir()
+        tables = generate_data(routes=2, days=3, seed=42, config_path=CONFIG_PATH)
+        for name, table in tables.items():
+            table.to_parquet(output / f"{name}.parquet", index=False)
+
+    for file_path in sorted(first.glob("*.parquet")):
+        assert file_path.read_bytes() == (second / file_path.name).read_bytes()
+
+
+def test_pings_and_arrivals_match_pre_extension_output() -> None:
+    tables = generate_data(routes=2, days=3, seed=42, config_path=CONFIG_PATH)
+    expected = {
+        "pings": (2673, "a032ea33b8aa78f3d3c0fc8a07397515af434ff6f9627f9a806139abb969c24e"),
+        "arrivals": (138, "d350d107f7845c8a07ee33d0fe29caf04cdd7a170224bf2b69d2a0fe3047698a"),
+    }
+
+    for table_name, (row_count, digest) in expected.items():
+        table = tables[table_name].sort_values(list(tables[table_name].columns)).reset_index(drop=True)
+        payload = table.to_csv(index=False, lineterminator="\n").encode("utf-8")
+        assert len(table) == row_count
+        assert hashlib.sha256(payload).hexdigest() == digest
