@@ -196,6 +196,7 @@ def _sample_rows(
                         "observed_at": actual,
                         "data_state": trust.data_state,
                         "scheduled_arrival": target_schedule,
+                        "target_stop_id": str(run.iloc[target_index]["stop_id"]),
                         "actual_arrival": actual,
                         "current_delay_s": current_delay,
                         "stops_remaining": len(stop_coords) - target_index,

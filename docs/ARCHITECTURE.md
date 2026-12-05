@@ -64,6 +64,8 @@ flowchart TD
 - Stale wording must include "last updated X min ago".
 - Suspect data emits no ETA and Stage 3 emits `status_unknown`.
 - Offline emits no ETA and Stage 3 emits `status_unknown`.
+- The route producer marks the destination record with the `final_stop` signal;
+  Stage 3 uses it with `child_status == "unknown"` for the final-stop escalation rule.
 
 ## Mode logic (Stage 3)
 - **Morning pickup:** parent waits at the stop. Alert on delay beyond the pickup window. Suppress if child status is `boarded`.
