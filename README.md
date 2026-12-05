@@ -47,7 +47,14 @@ pytest
 python -m sim.simulator --routes 3 --days 60 --out data/sim --seed 42
 python -m eval.run_all --data data/sim
 python -m bug.demo --replay data/sim/sample_day.parquet
+python -m bug.demo --replay data/sim/sample_day.parquet \
+  --outage 2025-01-06T02:00:00Z/2025-01-06T02:12:00Z --lang hi
 ```
+
+The replay reads the adjacent `routes.parquet`, `stops.parquet`, `arrivals.parquet`,
+`pings.parquet`, and optional `weather.parquet` files. It does not read incident labels.
+Stage 2 uses a supplied fitted model only when available; otherwise its configured
+history/model checks safely select the current-delay baseline.
 
 ## Honest limits
 - Thresholds (5 to 10 min windows, 10 min cooldown) are starting hypotheses, not standards.

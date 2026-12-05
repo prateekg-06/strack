@@ -47,6 +47,14 @@ flowchart TD
 | Stage 4 gets no confirmation | "Cause being checked" |
 | Stage 5 verifier fails | Plain template message |
 
+`bug.pipeline.run` wraps each stage: Stage 1 failures are treated as Offline;
+Stage 2 failures use the current-delay baseline; Stage 3 failures suppress ETA
+and report status unknown; Stage 4 failures leave the cause unconfirmed; and
+Stage 5 verification/render failures use localized plain wording. A Stage 2
+model and its feature/history artifacts are optional runtime inputs and must be
+trained on TRAIN days only. Without a fitted model, configured Stage 2 falls
+back to baseline.
+
 ## Parent-facing message rules
 - Display times in Asia/Kolkata. Delay minutes come from the Stage 2 p50 relative to
   `scheduled_arrival`, or from `current_delay_s` when p50 is unavailable; stale age comes
@@ -98,6 +106,8 @@ Escalate to dispatcher when any holds: Offline silence longer than `escalate_off
 - Its observed segment speed is compared strictly with the TRAIN-day median for that
   segment. For simulation, weather code `0` is treated as no weather flag; nonzero codes
   count as a weather flag because the simulator provides no separate traffic-flag series.
+- The replay demo derives the per-segment speed median table from chronological TRAIN-day
+  pings only and derives baseline residual buckets from TRAIN-day arrivals only.
 - Stage 4 priority is confirmed human note, offline speed drop (safety), `long_stop`,
   `off_route`, low speed with weather/traffic context, then `unknown`.
 - `ParentContext` contains only `child_id`, `stop_id`, and language and is passed to Stage 5.
