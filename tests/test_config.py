@@ -15,6 +15,7 @@ def test_load_valid_config() -> None:
 
     assert config.stage1.offline_after_s == 300
     assert config.stage2.conformal_coverage == 0.8
+    assert config.stage2.use_residual is True
     assert config.stage3.p_late_heads_up < config.stage3.p_late_alert
     assert (
         config.stage1.stale_after_s

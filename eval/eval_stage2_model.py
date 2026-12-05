@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from bug.config import load_config
-from bug.schema import Ping
+from bug.schema import AlertHistory, ChildStatus, EtaSource, Ping, StatusRecord
 from bug.stage1_trust import assess
 from bug.stage2_predict.baseline import (
     distance_m,
@@ -28,6 +28,7 @@ from bug.stage2_predict.model import (
     predict_stage2,
     train_model,
 )
+from bug.stage3_decide import decide
 from sim.simulator import generate_data
 
 _PARAMETER_GRID = (
@@ -130,6 +131,12 @@ def _sample_rows(
         (str(row["bus_id"]), row["date"])
         for row in tables["incidents"].to_dict(orient="records")
     }
+    incident_starts: dict[tuple[str, date], datetime] = {}
+    for incident in tables["incidents"].to_dict(orient="records"):
+        key = (str(incident["bus_id"]), incident["date"])
+        start = incident["start_ts"]
+        if key not in incident_starts or start < incident_starts[key]:
+            incident_starts[key] = start
     samples: list[dict[str, Any]] = []
 
     for _, run in arrivals.groupby(["bus_id", "date", "mode"], sort=True):
@@ -191,6 +198,7 @@ def _sample_rows(
                         "bus_id": bus_id,
                         "mode": str(run.iloc[0]["mode"]),
                         "incident_run": incident_run,
+                        "incident_start_ts": incident_starts.get((bus_id, run_date)),
                         "prediction_time": departure,
                         "available_at": departure,
                         "observed_at": actual,
@@ -261,7 +269,15 @@ def _baseline_rows(
                 {
                     "remaining": remaining,
                     "incident_run": row["incident_run"],
+                    "incident_start_ts": row["incident_start_ts"],
+                    "prediction_time": row["prediction_time"],
+                    "bus_id": row["bus_id"],
+                    "target_stop_id": row["target_stop_id"],
+                    "date": row["date"],
+                    "data_state": row["data_state"],
+                    "current_delay_s": row["current_delay_s"],
                     "actual": row["actual_arrival"],
+                    "scheduled": row["scheduled_arrival"],
                     "p10": current.p10,
                     "p50": current.p50,
                     "p90": current.p90,
@@ -280,7 +296,15 @@ def _baseline_rows(
             {
                 "remaining": remaining,
                 "incident_run": row["incident_run"],
+                "incident_start_ts": row["incident_start_ts"],
+                "prediction_time": row["prediction_time"],
+                "bus_id": row["bus_id"],
+                "target_stop_id": row["target_stop_id"],
+                "date": row["date"],
+                "data_state": row["data_state"],
+                "current_delay_s": row["current_delay_s"],
                 "actual": row["actual_arrival"],
+                "scheduled": row["scheduled_arrival"],
                 "p10": p10,
                 "p50": p50,
                 "p90": p90,
@@ -310,13 +334,18 @@ def _fit_candidates(
     train: list[dict[str, Any]],
     validation: list[dict[str, Any]],
     feature_names: list[str],
+    residual: bool = False,
 ) -> tuple[QuantileModel, dict[str, Any], float, int]:
     matrices = _feature_matrices(train, validation, [], feature_names)
     train_matrix, validation_matrix, _ = matrices
     train_fresh = [row for row in train if row["data_state"] == "fresh"]
     validation_fresh = [row for row in validation if row["data_state"] == "fresh"]
     targets = [
-        (row["actual_arrival"] - row["scheduled_arrival"]).total_seconds()
+        (
+            row["actual_arrival"] - _current_baseline_p50(row)
+            if residual
+            else row["actual_arrival"] - row["scheduled_arrival"]
+        ).total_seconds()
         for row in train_fresh
     ]
     best: tuple[float, QuantileModel, dict[str, Any]] | None = None
@@ -332,9 +361,9 @@ def _fit_candidates(
             {
                 "remaining": row["stops_remaining"],
                 "actual": row["actual_arrival"],
-                "p10": row["scheduled_arrival"] + timedelta(seconds=float(low[index])),
-                "p50": row["scheduled_arrival"] + timedelta(seconds=float(median[index])),
-                "p90": row["scheduled_arrival"] + timedelta(seconds=float(high[index])),
+                "p10": _model_base(row, residual) + timedelta(seconds=float(low[index])),
+                "p50": _model_base(row, residual) + timedelta(seconds=float(median[index])),
+                "p90": _model_base(row, residual) + timedelta(seconds=float(high[index])),
             }
             for index, row in enumerate(validation_fresh)
         ]
@@ -351,20 +380,196 @@ def _model_rows(
     model: QuantileModel,
     samples: list[dict[str, Any]],
     features: pd.DataFrame,
+    residual: bool = False,
 ) -> list[dict[str, Any]]:
     low, median, high = predict_model(model, features)
     return [
         {
             "remaining": int(row["stops_remaining"]),
             "incident_run": row["incident_run"],
+            "incident_start_ts": row["incident_start_ts"],
+            "prediction_time": row["prediction_time"],
+            "bus_id": row["bus_id"],
+            "target_stop_id": row["target_stop_id"],
+            "date": row["date"],
+            "data_state": row["data_state"],
+            "current_delay_s": row["current_delay_s"],
             "scheduled": row["scheduled_arrival"],
             "actual": row["actual_arrival"],
-            "p10": row["scheduled_arrival"] + timedelta(seconds=float(low[index])),
-            "p50": row["scheduled_arrival"] + timedelta(seconds=float(median[index])),
-            "p90": row["scheduled_arrival"] + timedelta(seconds=float(high[index])),
+            "p10": _model_base(row, residual) + timedelta(seconds=float(low[index])),
+            "p50": _model_base(row, residual) + timedelta(seconds=float(median[index])),
+            "p90": _model_base(row, residual) + timedelta(seconds=float(high[index])),
         }
         for index, row in enumerate(samples)
     ]
+
+
+def _current_baseline_p50(row: dict[str, Any]) -> datetime:
+    return row["scheduled_arrival"] + timedelta(seconds=int(row["current_delay_s"] or 0))
+
+
+def _model_base(row: dict[str, Any], residual: bool) -> datetime:
+    return _current_baseline_p50(row) if residual else row["scheduled_arrival"]
+
+
+def _prediction_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        row["bus_id"],
+        row["date"],
+        row["target_stop_id"],
+        row["prediction_time"],
+    )
+
+
+def _combined_forecasts(
+    samples: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    fresh_model_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    baseline_by_key = {_prediction_key(row): row for row in baseline_rows}
+    model_by_key = {_prediction_key(row): row for row in fresh_model_rows}
+    forecasts: list[dict[str, Any]] = []
+    for sample in samples:
+        key = _prediction_key(sample)
+        prediction = (
+            model_by_key.get(key)
+            if sample["data_state"] == "fresh"
+            else None
+        ) or baseline_by_key.get(key)
+        if prediction is None:
+            p10 = p50 = p90 = None
+        else:
+            p10, p50, p90 = prediction["p10"], prediction["p50"], prediction["p90"]
+        forecasts.append(
+            {
+                **sample,
+                "remaining": int(sample["stops_remaining"]),
+                "scheduled": sample["scheduled_arrival"],
+                "actual": sample["actual_arrival"],
+                "p10": p10,
+                "p50": p50,
+                "p90": p90,
+            }
+        )
+    return forecasts
+
+
+def _stage3_outcomes(
+    samples: list[dict[str, Any]],
+    forecasts: list[dict[str, Any]],
+    cfg: Any,
+    naive: bool = False,
+) -> list[dict[str, Any]]:
+    forecast_by_key = {_prediction_key(row): row for row in forecasts}
+    history = AlertHistory()
+    outcomes: list[dict[str, Any]] = []
+    for sample in sorted(
+        samples,
+        key=lambda row: (
+            row["prediction_time"],
+            row["bus_id"],
+            row["target_stop_id"],
+        ),
+    ):
+        forecast = forecast_by_key[_prediction_key(sample)]
+        window_end = sample["scheduled_arrival"] + timedelta(
+            minutes=cfg.stage3.pickup_window_min
+        )
+        if naive:
+            p50 = forecast["p50"]
+            alert = p50 is not None and p50 > window_end
+            previous = history.get_last_alert_time(
+                sample["bus_id"], sample["target_stop_id"]
+            )
+            if previous is not None and (
+                sample["prediction_time"] - previous
+            ).total_seconds() < cfg.stage3.cooldown_s:
+                alert = False
+            action = "delay_alert" if alert else "none"
+            if alert:
+                history.record_alert(
+                    sample["bus_id"],
+                    sample["target_stop_id"],
+                    action,
+                    sample["prediction_time"],
+                )
+            p_late = None
+        else:
+            source: EtaSource = (
+                "model"
+                if forecast["p50"] is not None and sample["data_state"] == "fresh"
+                else "baseline" if forecast["p50"] is not None else "none"
+            )
+            child_status: ChildStatus = (
+                "waiting" if sample["mode"] == "morning_pickup" else "on_bus"
+            )
+            record = StatusRecord(
+                bus_id=sample["bus_id"],
+                stop_id=sample["target_stop_id"],
+                mode=sample["mode"],
+                ts=sample["prediction_time"],
+                scheduled_arrival=sample["scheduled_arrival"],
+                current_delay_s=sample["current_delay_s"],
+                offline_s=int(sample["stale_s"]),
+                last_ping_ts=sample["last_ping_ts"],
+                location=None,
+                data_state=sample["data_state"],
+                signals=["final_stop"] if int(sample["stops_remaining"]) == 1 else [],
+                eta_p10=forecast["p10"],
+                eta_p50=forecast["p50"],
+                eta_p90=forecast["p90"],
+                eta_source=source,
+                window_start=sample["scheduled_arrival"]
+                - timedelta(minutes=cfg.stage3.pickup_window_min),
+                window_end=window_end,
+                p_late=None,
+                child_status=child_status,
+                action="none",
+                next_update_ts=None,
+                reason_code=None,
+                reason_source="none",
+                message=None,
+            )
+            result = decide(record, history, cfg)
+            action = result.action
+            p_late = result.p_late
+            alert = action in {"delay_alert", "heads_up"}
+        outcomes.append(
+            {
+                "case_key": _prediction_key(sample)[:3],
+                "bus_id": sample["bus_id"],
+                "stop_id": sample["target_stop_id"],
+                "date": sample["date"],
+                "remaining": int(sample["stops_remaining"]),
+                "actual": sample["actual_arrival"],
+                "late": sample["actual_arrival"] > window_end,
+                "incident": sample["incident_run"],
+                "incident_run": sample["incident_run"],
+                "incident_start_ts": sample["incident_start_ts"],
+                "prediction_time": sample["prediction_time"],
+                "alert": alert,
+                "action": action,
+                "p_late": p_late,
+            }
+        )
+    return outcomes
+
+
+def _stage3_summary(rows: list[dict[str, Any]]) -> tuple[float, float, float]:
+    selected = [row for row in rows if row["alert"]]
+    late_cases = {row["case_key"] for row in rows if row["late"]}
+    alerted_late = {row["case_key"] for row in selected if row["late"]}
+    weeks = {
+        (row["bus_id"], row["stop_id"], row["date"].isocalendar()[:2])
+        for row in rows
+    }
+    return (
+        sum(bool(row["late"]) for row in selected) / len(selected)
+        if selected
+        else 0.0,
+        len(alerted_late) / len(late_cases) if late_cases else 0.0,
+        len(selected) / len(weeks) if weeks else 0.0,
+    )
 
 
 def run(
@@ -398,9 +603,47 @@ def run(
     if not train or not validation or not test:
         raise ValueError("Chronological split produced an empty partition")
 
-    _, parameters, validation_mae, val_points = _fit_candidates(
+    original_candidate, parameters, validation_mae, val_points = _fit_candidates(
         train, validation_tuning, cfg.stage2.features
     )
+    residual_candidate, residual_parameters, residual_validation_mae, _ = (
+        _fit_candidates(train, validation_tuning, cfg.stage2.features, residual=True)
+    )
+    validation_fresh = [
+        row for row in validation_tuning if row["data_state"] == "fresh"
+    ]
+    validation_features = build_features(
+        validation_fresh,
+        cfg.stage2.features,
+        [row for row in train if row["data_state"] == "fresh"],
+    )
+    original_validation_rows = _model_rows(
+        original_candidate, validation_fresh, validation_features
+    )
+    residual_validation_rows = _model_rows(
+        residual_candidate, validation_fresh, validation_features, residual=True
+    )
+    validation_incident_mae = {
+        is_incident: _metric(
+            [row for row in original_validation_rows if row["incident_run"] is is_incident]
+        )[0]
+        for is_incident in (True, False)
+    }
+    residual_validation_incident_mae = {
+        is_incident: _metric(
+            [row for row in residual_validation_rows if row["incident_run"] is is_incident]
+        )[0]
+        for is_incident in (True, False)
+    }
+    use_residual = (
+        residual_validation_incident_mae[True] < validation_incident_mae[True]
+        and residual_validation_incident_mae[False]
+        <= validation_incident_mae[False] + 0.1
+    )
+    selected_validation_mae = (
+        residual_validation_mae if use_residual else validation_mae
+    )
+    selected_parameters = residual_parameters if use_residual else parameters
     current_errors, schedule_errors = _error_buckets(train)
     baseline_validation_rows, _ = _baseline_rows(
         [row for row in validation_tuning if row["data_state"] == "fresh"],
@@ -412,7 +655,7 @@ def run(
     use_model = (
         len({row["date"] for row in train if row["data_state"] == "fresh"})
         >= cfg.stage2.min_history_days
-        and validation_mae < baseline_validation_mae
+        and selected_validation_mae < baseline_validation_mae
     )
 
     ablation_features = [
@@ -429,6 +672,14 @@ def run(
         for row in train_fresh
     ]
     final_model = train_model(train_matrix, train_targets, (0.1, 0.5, 0.9), parameters)
+    residual_targets = [
+        (row["actual_arrival"] - _current_baseline_p50(row)).total_seconds()
+        for row in train_fresh
+    ]
+    final_residual_model = train_model(
+        train_matrix, residual_targets, (0.1, 0.5, 0.9), residual_parameters
+    )
+    selected_model = final_residual_model if use_residual else final_model
     ablation_matrix = build_features(train_fresh, ablation_features, train_fresh)
     final_ablation = train_model(
         ablation_matrix, train_targets, (0.1, 0.5, 0.9), ablation_parameters
@@ -444,8 +695,17 @@ def run(
     conformal_offset_s = _conformal_offset(
         calibration_rows, cfg.stage2.conformal_coverage
     )
+    residual_calibration_rows = _model_rows(
+        final_residual_model, calibration_fresh, calibration_features, residual=True
+    )
+    residual_conformal_offset_s = _conformal_offset(
+        residual_calibration_rows, cfg.stage2.conformal_coverage
+    )
     calibrated_validation_rows = _apply_conformal_offset(
         calibration_rows, conformal_offset_s
+    )
+    calibrated_residual_validation_rows = _apply_conformal_offset(
+        residual_calibration_rows, residual_conformal_offset_s
     )
 
     current_rows, schedule_rows = _baseline_rows(
@@ -457,6 +717,78 @@ def run(
     calibrated_model_rows = _apply_conformal_offset(
         uncalibrated_model_rows, conformal_offset_s
     )
+    uncalibrated_residual_rows = _model_rows(
+        final_residual_model, test_fresh, test_features, residual=True
+    )
+    calibrated_residual_rows = _apply_conformal_offset(
+        uncalibrated_residual_rows, residual_conformal_offset_s
+    )
+    original_forecasts = _combined_forecasts(
+        test, current_rows, calibrated_model_rows
+    )
+    residual_forecasts = _combined_forecasts(
+        test, current_rows, calibrated_residual_rows
+    )
+    current_forecasts = _combined_forecasts(test, current_rows, [])
+    original_outcomes = _stage3_outcomes(test, original_forecasts, cfg)
+    residual_outcomes = _stage3_outcomes(test, residual_forecasts, cfg)
+    naive_outcomes = _stage3_outcomes(test, current_forecasts, cfg, naive=True)
+    comparative_rows = {
+        "Original model": [
+            row for row in original_forecasts if row["p50"] is not None
+        ],
+        "Residual model": [
+            row for row in residual_forecasts if row["p50"] is not None
+        ],
+        "Current-delay baseline": [
+            row for row in current_forecasts if row["p50"] is not None
+        ],
+    }
+    stage3_outcome_groups = {
+        "Original model": original_outcomes,
+        "Residual model": residual_outcomes,
+        "Current-delay baseline (naive rule)": naive_outcomes,
+    }
+    incident_diagnostics: list[tuple[str, int, float, float, float, float, float, float]] = []
+    for label, predicate in (
+        ("Before incident start", lambda row: row["prediction_time"] < row["incident_start_ts"]),
+        ("After incident start", lambda row: row["prediction_time"] >= row["incident_start_ts"]),
+    ):
+        group_samples = [
+            row for row in test
+            if row["incident_run"] and row["incident_start_ts"] is not None and predicate(row)
+        ]
+        if not group_samples:
+            continue
+        group_keys = {_prediction_key(row) for row in group_samples}
+        group_metrics = {
+            name: _metric([row for row in rows if _prediction_key(row) in group_keys])[0]
+            for name, rows in comparative_rows.items()
+        }
+        group_outcomes = {
+            name: [
+                row for row in rows
+                if (
+                    row["bus_id"],
+                    row["date"],
+                    row["stop_id"],
+                    row["prediction_time"],
+                ) in group_keys
+            ]
+            for name, rows in stage3_outcome_groups.items()
+        }
+        incident_diagnostics.append(
+            (
+                label,
+                len(group_samples),
+                group_metrics["Original model"],
+                group_metrics["Residual model"],
+                group_metrics["Current-delay baseline"],
+                _stage3_summary(group_outcomes["Original model"])[1],
+                _stage3_summary(group_outcomes["Residual model"])[1],
+                _stage3_summary(group_outcomes["Current-delay baseline (naive rule)"])[1],
+            )
+        )
     ablation_test_features = build_features(test_fresh, ablation_features, train_fresh)
     ablation_rows = _model_rows(final_ablation, test_fresh, ablation_test_features)
 
@@ -486,10 +818,10 @@ def run(
         }
     )
     importance = np.mean(
-        [estimator.feature_importances_ for estimator in final_model.estimators], axis=0
+        [estimator.feature_importances_ for estimator in selected_model.estimators], axis=0
     )
     importance_rows = sorted(
-        zip(final_model.feature_names, importance, strict=True),
+        zip(selected_model.feature_names, importance, strict=True),
         key=lambda item: (-float(item[1]), item[0]),
     )
     mae, median, coverage = _metric(uncalibrated_model_rows)
@@ -517,8 +849,9 @@ def run(
             history_days,
             cfg.stage2.min_history_days,
             use_model,
-            final_model,
+            selected_model,
             row_features,
+            use_residual,
         )
         fallback_counts[prediction.eta_source] += 1
         if prediction.eta_source != "model":
@@ -618,13 +951,28 @@ def run(
         f"test days: **{len(test_set)}**.",
         f"[simulated] Hyperparameter-selection validation days: **{len(tuning_days)}**; "
         f"conformal calibration validation days: **{len(calibration_days)}**.",
-        f"[simulated] Validation model MAE: **{validation_mae:.2f} min** "
+        f"[simulated] Validation selected-model MAE: **{selected_validation_mae:.2f} min** "
         f"on {val_points} fresh cases; "
         f"current-delay baseline MAE: **{baseline_validation_mae:.2f} min**.",
-        f"[simulated] Selected parameters (validation only): `{parameters}`.",
+        f"[simulated] Selected parameters (validation only): `{selected_parameters}`.",
+        "[simulated] Residual design rule, applied on validation tuning days only: "
+        "enable `stage2.use_residual` only if residual incident-run MAE is lower than "
+        "the original model's and residual no-incident MAE is no more than 0.1 min "
+        "worse than the original model's.",
+        (
+            "[simulated] Validation rule passed: `stage2.use_residual=true`."
+            if use_residual
+            else "[simulated] Validation rule did not pass: `stage2.use_residual=false`; "
+            "the original schedule-relative target is retained."
+        ),
+        f"[simulated] Validation incident MAE, original/residual: "
+        f"{validation_incident_mae[True]:.2f}/{residual_validation_incident_mae[True]:.2f} min; "
+        f"no-incident MAE: {validation_incident_mae[False]:.2f}/"
+        f"{residual_validation_incident_mae[False]:.2f} min.",
         (
             f"[simulated] `stage2.use_model=true`: validation model MAE beats the "
-            f"current-delay baseline by {baseline_validation_mae - validation_mae:.2f} min."
+            f"current-delay baseline by "
+            f"{baseline_validation_mae - selected_validation_mae:.2f} min."
             if use_model
             else "[simulated] `stage2.use_model=false`: model did not beat the "
             "current-delay baseline on validation."
@@ -633,7 +981,10 @@ def run(
         f"validation-only CQR adjustment: **{conformal_offset_s / 60:.2f} min** "
         f"({len(calibration_rows)} calibration cases).",
         f"[simulated] Calibration-split coverage: **{_metric(calibration_rows)[2]:.3f}** "
-        f"before and **{_metric(calibrated_validation_rows)[2]:.3f}** after calibration.",
+        f"before and **{_metric(calibrated_validation_rows)[2]:.3f}** after calibration "
+        f"(original design); residual-design calibration coverage: "
+        f"**{_metric(residual_calibration_rows)[2]:.3f}** before and "
+        f"**{_metric(calibrated_residual_validation_rows)[2]:.3f}** after.",
         "",
         "## [simulated] One-time Test Results",
         "",
@@ -825,6 +1176,82 @@ def run(
             "",
         ]
     )
+    lines.extend(
+        [
+            "## [simulated] Original vs Residual Incident Experiment",
+            "",
+            f"[simulated] Validation-selected runtime design: "
+            f"**{'residual target' if use_residual else 'schedule-relative target'}**. "
+            "Incident metadata was used only for the validation design comparison and "
+            "TEST reporting; it was excluded from every feature matrix.",
+            "[simulated] Coverage below is after each design's separate validation-only "
+            "split-conformal calibration; MAE is the calibrated model p50 (unchanged by "
+            "range expansion). Non-fresh cases use the current-delay baseline or no ETA.",
+            "",
+            "| Test group | Design | MAE (min) | P10-P90 coverage | Stage 3 precision | "
+            "Stage 3 recall | Alerts / parent-week | N |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for group_label, predicate in (
+        ("Overall", lambda row: True),
+        ("Incident runs", lambda row: row["incident_run"]),
+        ("No-incident runs", lambda row: not row["incident_run"]),
+    ):
+        for design, forecast_rows, outcome_rows in (
+            ("Original model", comparative_rows["Original model"], original_outcomes),
+            ("Residual model", comparative_rows["Residual model"], residual_outcomes),
+            (
+                "Current-delay baseline",
+                comparative_rows["Current-delay baseline"],
+                naive_outcomes,
+            ),
+        ):
+            selected_forecasts = [row for row in forecast_rows if predicate(row)]
+            selected_outcomes = [row for row in outcome_rows if predicate(row)]
+            mae_value, _, coverage_value = _metric(selected_forecasts)
+            precision, recall, alerts_per_week = _stage3_summary(selected_outcomes)
+            lines.append(
+                f"| [simulated] {group_label} | {design} | {mae_value:.2f} | "
+                f"{coverage_value:.3f} | {precision:.3f} | {recall:.3f} | "
+                f"{alerts_per_week:.2f} | {len(selected_forecasts)} |"
+            )
+    lines.extend(
+        [
+            "",
+            "Stage 3 model rows use the configured Stage 3 thresholds and the calibrated "
+            "p10/p50/p90 forecasts. The current-delay baseline comparator is the naive "
+            "rule that alerts when its p50 exceeds the configured window, with the "
+            "configured cooldown. Parent-week denominator is distinct bus/stop/week "
+            "because the simulated data has no parent identifier.",
+            "",
+            "## [simulated] Incident Start-Time Diagnostic (TEST only)",
+            "",
+            "Incident start timestamps are evaluation-only. Pre/post membership is based "
+            "on prediction_time relative to the incident's earliest start_ts.",
+            "",
+            "| Prediction group | N | Original MAE | Residual MAE | Baseline MAE | "
+            "Original Stage 3 recall | Residual Stage 3 recall | Naive current-delay recall |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for diagnostic in incident_diagnostics:
+        (
+            label,
+            count,
+            original_mae,
+            residual_mae,
+            baseline_mae,
+            original_recall,
+            residual_recall,
+            naive_recall,
+        ) = diagnostic
+        lines.append(
+            f"| [simulated] {label} | {count} | {original_mae:.2f} | "
+            f"{residual_mae:.2f} | {baseline_mae:.2f} | {original_recall:.3f} | "
+            f"{residual_recall:.3f} | {naive_recall:.3f} |"
+        )
+    lines.append("")
     report = Path(report_path)
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("\n".join(lines), encoding="utf-8")
@@ -835,6 +1262,7 @@ def run(
         "baseline_mae_min": overall_baseline,
         "schedule_mae_min": overall_schedule,
         "use_model": use_model,
+        "use_residual": use_residual,
     }
 
 

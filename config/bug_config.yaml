@@ -13,6 +13,7 @@ stage2:
   stop_radius_m: 75
   conformal_coverage: 0.8
   use_model: true
+  use_residual: true
   features: [hour, weekday, speed_kmh, stops_remaining, segment_mean_tt, weather_code, current_delay_s]
 stage3:
   pickup_window_min: 5      # +/- minutes around scheduled time

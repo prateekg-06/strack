@@ -26,6 +26,7 @@ class Stage2Config:
     stop_radius_m: float
     conformal_coverage: float
     use_model: bool = False
+    use_residual: bool = False
 
 
 @dataclass
@@ -95,6 +96,7 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
         stop_radius_m=_required_float(stage2, "stop_radius_m", "stage2"),
         conformal_coverage=_required_float(stage2, "conformal_coverage", "stage2"),
         use_model=bool(stage2.get("use_model", False)),
+        use_residual=bool(stage2.get("use_residual", False)),
     )
     if not 0.0 < stage2_config.conformal_coverage < 1.0:
         raise ValueError("stage2.conformal_coverage must be between 0 and 1")

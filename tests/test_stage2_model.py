@@ -176,3 +176,37 @@ def test_prediction_falls_back_for_insufficient_history_stale_and_model_error() 
     assert broken_model.fallback_reason.startswith("model_error:")
     assert offline.eta_source == "none"
     assert offline.p50 is None
+
+
+def test_residual_predictions_are_added_to_current_delay_baseline() -> None:
+    scheduled = datetime(2025, 1, 1, 7, tzinfo=UTC)
+    features = pd.DataFrame({"x": np.arange(60, dtype=float)})
+    model = train_model(
+        features,
+        np.full(60, 120.0),
+        (0.1, 0.5, 0.9),
+        {"n_estimators": 20, "min_child_samples": 3},
+    )
+    one_feature = pd.DataFrame({"x": [10.0]})
+    low, median, high = predict_model(model, one_feature)
+
+    prediction = predict_stage2(
+        scheduled,
+        60,
+        2,
+        {2: [-120, 120]},
+        "fresh",
+        0,
+        120,
+        30,
+        14,
+        True,
+        model,
+        one_feature,
+        residual_to_baseline=True,
+    )
+
+    assert prediction.eta_source == "model"
+    assert prediction.p10 == scheduled + timedelta(seconds=60 + float(low[0]))
+    assert prediction.p50 == scheduled + timedelta(seconds=60 + float(median[0]))
+    assert prediction.p90 == scheduled + timedelta(seconds=60 + float(high[0]))

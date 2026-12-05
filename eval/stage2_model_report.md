@@ -4,11 +4,14 @@
 [simulated] Test dates: `2025-02-23` through `2025-03-06`.
 [simulated] Training days: **36**; validation days: **12**; test days: **12**.
 [simulated] Hyperparameter-selection validation days: **6**; conformal calibration validation days: **6**.
-[simulated] Validation model MAE: **1.04 min** on 1639 fresh cases; current-delay baseline MAE: **3.30 min**.
+[simulated] Validation selected-model MAE: **1.02 min** on 1639 fresh cases; current-delay baseline MAE: **3.30 min**.
 [simulated] Selected parameters (validation only): `{'n_estimators': 160, 'learning_rate': 0.05, 'num_leaves': 15, 'min_child_samples': 20}`.
-[simulated] `stage2.use_model=true`: validation model MAE beats the current-delay baseline by 2.25 min.
+[simulated] Residual design rule, applied on validation tuning days only: enable `stage2.use_residual` only if residual incident-run MAE is lower than the original model's and residual no-incident MAE is no more than 0.1 min worse than the original model's.
+[simulated] Validation rule passed: `stage2.use_residual=true`.
+[simulated] Validation incident MAE, original/residual: 4.27/4.19 min; no-incident MAE: 0.70/0.69 min.
+[simulated] `stage2.use_model=true`: validation model MAE beats the current-delay baseline by 2.28 min.
 [simulated] Conformal target from config: **0.80**; validation-only CQR adjustment: **0.08 min** (1689 calibration cases).
-[simulated] Calibration-split coverage: **0.761** before and **0.800** after calibration.
+[simulated] Calibration-split coverage: **0.761** before and **0.800** after calibration (original design); residual-design calibration coverage: **0.728** before and **0.800** after.
 
 ## [simulated] One-time Test Results
 
@@ -136,13 +139,13 @@ Mean LightGBM split importance across p10, p50, and p90 models.
 
 | Feature | Mean importance |
 |---|---:|
-| [simulated] current_delay_s | 665.7 |
-| [simulated] segment_mean_tt | 522.7 |
-| [simulated] speed_kmh | 393.3 |
-| [simulated] weekday | 206.7 |
-| [simulated] weather_code | 182.7 |
-| [simulated] stops_remaining | 151.0 |
-| [simulated] hour | 118.0 |
+| [simulated] speed_kmh | 552.3 |
+| [simulated] segment_mean_tt | 494.7 |
+| [simulated] current_delay_s | 441.7 |
+| [simulated] weekday | 276.0 |
+| [simulated] weather_code | 205.0 |
+| [simulated] hour | 146.3 |
+| [simulated] stops_remaining | 124.0 |
 
 ## [simulated] Feature Ablation
 
@@ -156,3 +159,31 @@ Gains from `hour` and `weather_code` may reflect the simulator's own rules.
 [simulated] Test has **3388** fresh model predictions and **3388** current-delay baseline predictions; schedule-only reference covers **3397** cases.
 [simulated] Model test coverage (0.725) is below current-delay baseline coverage (0.832) before calibration.
 [simulated] Quantiles are sorted at prediction time to enforce p10 <= p50 <= p90.
+
+## [simulated] Original vs Residual Incident Experiment
+
+[simulated] Validation-selected runtime design: **residual target**. Incident metadata was used only for the validation design comparison and TEST reporting; it was excluded from every feature matrix.
+[simulated] Coverage below is after each design's separate validation-only split-conformal calibration; MAE is the calibrated model p50 (unchanged by range expansion). Non-fresh cases use the current-delay baseline or no ETA.
+
+| Test group | Design | MAE (min) | P10-P90 coverage | Stage 3 precision | Stage 3 recall | Alerts / parent-week | N |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [simulated] Overall | Original model | 1.83 | 0.755 | 0.870 | 0.909 | 3.74 | 3388 |
+| [simulated] Overall | Residual model | 1.72 | 0.802 | 0.887 | 0.913 | 3.68 | 3388 |
+| [simulated] Overall | Current-delay baseline | 4.05 | 0.832 | 1.000 | 0.779 | 1.58 | 3388 |
+| [simulated] Incident runs | Original model | 6.29 | 0.457 | 0.914 | 0.768 | 1.83 | 711 |
+| [simulated] Incident runs | Residual model | 5.83 | 0.520 | 0.921 | 0.768 | 1.82 | 711 |
+| [simulated] Incident runs | Current-delay baseline | 8.66 | 0.563 | 1.000 | 0.829 | 1.33 | 711 |
+| [simulated] No-incident runs | Original model | 0.65 | 0.835 | 0.855 | 0.987 | 3.02 | 2677 |
+| [simulated] No-incident runs | Residual model | 0.63 | 0.877 | 0.876 | 0.993 | 2.96 | 2677 |
+| [simulated] No-incident runs | Current-delay baseline | 2.82 | 0.903 | 1.000 | 0.752 | 0.98 | 2677 |
+
+Stage 3 model rows use the configured Stage 3 thresholds and the calibrated p10/p50/p90 forecasts. The current-delay baseline comparator is the naive rule that alerts when its p50 exceeds the configured window, with the configured cooldown. Parent-week denominator is distinct bus/stop/week because the simulated data has no parent identifier.
+
+## [simulated] Incident Start-Time Diagnostic (TEST only)
+
+Incident start timestamps are evaluation-only. Pre/post membership is based on prediction_time relative to the incident's earliest start_ts.
+
+| Prediction group | N | Original MAE | Residual MAE | Baseline MAE | Original Stage 3 recall | Residual Stage 3 recall | Naive current-delay recall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [simulated] Before incident start | 489 | 7.87 | 7.86 | 11.01 | 0.507 | 0.493 | 0.225 |
+| [simulated] After incident start | 222 | 2.82 | 1.35 | 3.49 | 0.583 | 0.583 | 0.983 |

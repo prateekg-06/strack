@@ -118,6 +118,7 @@ def predict_stage2(
     use_model: bool,
     model: object | None,
     features: object | None,
+    residual_to_baseline: bool = False,
 ) -> Stage2Prediction:
     """Predict model ETAs when eligible; otherwise return the baseline safely.
 
@@ -146,11 +147,13 @@ def predict_stage2(
         return _from_baseline(baseline, "model_or_features_missing")
     try:
         low, median, high = predict_model(model, features)
-        schedule = require_utc(scheduled_arrival, "scheduled_arrival")
-        if schedule is None:
-            raise ValueError("scheduled_arrival must be timezone-aware")
+        base_eta = baseline.p50 if residual_to_baseline else require_utc(
+            scheduled_arrival, "scheduled_arrival"
+        )
+        if base_eta is None:
+            raise ValueError("model prediction requires a usable baseline or schedule")
         p10, p50, p90 = (
-            schedule + timedelta(seconds=float(value[0]))
+            base_eta + timedelta(seconds=float(value[0]))
             for value in (low, median, high)
         )
     except Exception as error:
