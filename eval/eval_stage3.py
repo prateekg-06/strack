@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,7 @@ from bug.schema import AlertHistory, ChildStatus, EtaSource, StatusRecord
 from bug.stage2_predict.baseline import predict_baseline, split_by_day
 from bug.stage2_predict.features import build_features
 from bug.stage2_predict.model import train_model
-from bug.stage3_decide import decide
+from bug.stage3_decide import decide, escalation_reasons
 from eval.eval_stage2_model import (
     _apply_conformal_offset,
     _conformal_offset,
@@ -65,12 +66,19 @@ def _parent_week_count(rows: list[dict[str, Any]]) -> int:
 
 
 def _metrics(
-    rows: list[dict[str, Any]], actions: set[str] | None = None
+    rows: list[dict[str, Any]],
+    actions: set[str] | None = None,
+    *,
+    include_escalations: bool = False,
 ) -> dict[str, float | int]:
     late_keys = {row["case_key"] for row in rows if row["late"]}
+    notified_actions = set(_ACTIONS)
+    if include_escalations:
+        notified_actions.add("escalate")
     selected = [
         row for row in rows
-        if row["alert"] and (actions is None or row["action"] in actions)
+        if row["action"] in notified_actions
+        and (actions is None or row["action"] in actions)
     ]
     true_alerts = [row for row in selected if row["late"]]
     alerted_late = {row["case_key"] for row in true_alerts}
@@ -106,6 +114,8 @@ def _metrics(
 def _incident_recall_splits(
     rows: list[dict[str, Any]],
     actions: set[str] | None = None,
+    *,
+    include_escalations: bool = False,
 ) -> tuple[float, float]:
     """Return incident-run recall before and after the recorded incident start."""
     incident_rows = [row for row in rows if row["incident"]]
@@ -120,9 +130,186 @@ def _incident_recall_splits(
         and row["prediction_time"] >= row["incident_start_ts"]
     ]
     return (
-        float(_metrics(before, actions)["recall"]),
-        float(_metrics(after, actions)["recall"]),
+        float(
+            _metrics(before, actions, include_escalations=include_escalations)[
+                "recall"
+            ]
+        ),
+        float(
+            _metrics(after, actions, include_escalations=include_escalations)[
+                "recall"
+            ]
+        ),
     )
+
+
+_ACTION_COUNT_ORDER = ("none", "heads_up", "delay_alert", "status_unknown", "escalate")
+
+
+def _late_action_groups(
+    rows: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    late_rows = [row for row in rows if row["late"]]
+    return {
+        "Incident before start": [
+            row for row in late_rows
+            if row["incident"]
+            and row["incident_start_ts"] is not None
+            and row["prediction_time"] < row["incident_start_ts"]
+        ],
+        "Incident after start": [
+            row for row in late_rows
+            if row["incident"]
+            and row["incident_start_ts"] is not None
+            and row["prediction_time"] >= row["incident_start_ts"]
+        ],
+        "No incident": [row for row in late_rows if not row["incident"]],
+    }
+
+
+def _action_count_table(
+    model_off: list[dict[str, Any]],
+    model_on: list[dict[str, Any]],
+) -> list[str]:
+    lines = [
+        "## [simulated] TEST action counts on late prediction points",
+        "",
+        "Counts are `decide()` actions, not parent-alert counts. Reported for both "
+        "configured-threshold model policies so escalation precedence is visible.",
+        "",
+        "| Run group | Visible-delay rule | Late points | none | heads_up | "
+        "delay_alert | status_unknown | escalate |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for group, model_off_rows, model_on_rows in (
+        (
+            name,
+            _late_action_groups(model_off).get(name, []),
+            _late_action_groups(model_on).get(name, []),
+        )
+        for name in (
+            "Incident before start",
+            "Incident after start",
+            "No incident",
+        )
+    ):
+        for label, rows in (("off", model_off_rows), ("on", model_on_rows)):
+            counts = Counter(row["action"] for row in rows)
+            lines.append(
+                f"| [simulated] {group} | {label} | {len(rows)} | "
+                + " | ".join(str(counts[action]) for action in _ACTION_COUNT_ORDER)
+                + " |"
+            )
+    return lines
+
+
+def _escalation_rule_table(
+    outcomes: list[dict[str, Any]],
+) -> list[str]:
+    rule_names = (
+        ("offline", "Offline silence"),
+        ("delay", "Delay beyond configured limit"),
+        ("safety_reason", "Safety reason"),
+        ("unknown_at_final_stop", "Unknown child status at final stop"),
+    )
+    escalations = [row for row in outcomes if row["action"] == "escalate"]
+    lines = [
+        "## [simulated] TEST escalation-rule attribution",
+        "",
+        "A record can trigger multiple fixed rules; per-rule counts may therefore "
+        "overlap. Counts below are records on which `decide()` returned `escalate`.",
+        "",
+        "| Fixed rule | Escalate actions attributed |",
+        "|---|---:|",
+        f"| [simulated] Any rule | {len(escalations)} |",
+    ]
+    for rule, title in rule_names:
+        count = sum(rule in row["escalation_rules"] for row in escalations)
+        lines.append(f"| [simulated] {title} | {count} |")
+    return lines
+
+
+def _visible_delay_hypothesis_lines(
+    outcomes: list[dict[str, Any]],
+    cfg: BugConfig,
+) -> list[str]:
+    late_post_incident = [
+        row for row in _late_action_groups(outcomes)["Incident after start"]
+    ]
+    delay_escalations = [
+        row
+        for row in late_post_incident
+        if row["action"] == "escalate" and "delay" in row["escalation_rules"]
+    ]
+    visible_escalations = [
+        row for row in delay_escalations if row["visible_delay_condition"]
+    ]
+    visible_low_probability = [
+        row
+        for row in visible_escalations
+        if row["visible_delay_condition"]
+        and not (
+            row["child_status"] == "boarded"
+            and row["mode"] == "morning_pickup"
+        )
+        and (row["p_late"] is None or row["p_late"] < cfg.stage3.p_late_alert)
+    ]
+    hidden_visible = [
+        row
+        for row in visible_low_probability
+        if row["action"] == "escalate"
+    ]
+    probability_branch_would_alert = sum(
+        row["p_late"] is not None
+        and row["p_late"] >= cfg.stage3.p_late_alert
+        and not (
+            row["mode"] == "morning_pickup"
+            and row["child_status"] == "boarded"
+        )
+        for row in delay_escalations
+    )
+    parent_alert_recall = float(_metrics(late_post_incident)["recall"])
+    parent_notified_recall = float(
+        _metrics(late_post_incident, include_escalations=True)["recall"]
+    )
+    lines = [
+        "",
+        "## [simulated] Escalation artifact diagnosis",
+        "",
+        f"[simulated] Late incident points after start: {len(late_post_incident)}; "
+        f"delay-rule escalations: {len(delay_escalations)}; of those, "
+        f"{len(visible_escalations)} had a current-delay baseline already beyond "
+        f"window_end and {probability_branch_would_alert} also met the configured "
+        f"p_late alert threshold. Visible-delay-only cases pre-empted by escalation "
+        f"(visible baseline late, but p_late below threshold): {len(hidden_visible)}.",
+        f"[simulated] Parent-alert recall on those points: {parent_alert_recall:.3f}; "
+        f"parent-notified recall including escalations: {parent_notified_recall:.3f}.",
+    ]
+    if delay_escalations:
+        lines.append(
+            "[simulated] The escalation/accounting hypothesis is supported: "
+            "`decide()` returns `escalate` before alert rules, and the parent-alert "
+            "metric excluded those actions."
+        )
+    else:
+        lines.append(
+            "[simulated] The escalation/accounting hypothesis is not supported for "
+            "late incident points after start: none escalated because of the delay rule."
+        )
+    if hidden_visible:
+        lines.append(
+            "[simulated] The visible-delay rule also had unique cases pre-empted by "
+            "the escalation branch."
+        )
+    else:
+        lines.append(
+            "[simulated] There were no visible-delay-only cases pre-empted here; "
+            "where delay escalations had a visible-late baseline, the probability "
+            "branch also met its alert threshold. Thus the recall gap is caused by "
+            "excluding escalation from parent-alert accounting, not by a missing "
+            "visible-delay-only action in this TEST slice."
+        )
+    return lines
 
 
 def _two_threshold_sweep_lines(
@@ -270,6 +457,7 @@ def _evaluate_model_policy(
             policy_cfg,
             visible_delay_rule=visible_delay_rule,
         )
+        triggered_escalations = escalation_reasons(record, policy_cfg)
         outcomes.append(
             {
                 "case_key": key[:3],
@@ -277,6 +465,7 @@ def _evaluate_model_policy(
                 "stop_id": row["target_stop_id"],
                 "date": row["date"],
                 "prediction_time": row["prediction_time"],
+                "mode": row["mode"],
                 "remaining": int(row["stops_remaining"]),
                 "actual": row["actual_arrival"],
                 "late": row["actual_arrival"] > window_end,
@@ -284,6 +473,15 @@ def _evaluate_model_policy(
                 "incident_start_ts": row["incident_start_ts"],
                 "alert": result.action in _ACTIONS,
                 "action": result.action,
+                "escalation_rules": triggered_escalations,
+                "visible_delay_condition": (
+                    row["data_state"] == "fresh"
+                    and row["current_delay_s"] is not None
+                    and row["scheduled_arrival"]
+                    + timedelta(seconds=row["current_delay_s"])
+                    > window_end
+                ),
+                "child_status": record.child_status,
                 "alert_ts": row["prediction_time"],
                 "p_late": result.p_late,
             }
@@ -726,8 +924,14 @@ def run(
             "",
             "## [simulated] One-time TEST results",
             "",
-            "| Policy | Precision | Recall | Alerts / parent-week | Median lead (min) | "
-            "Incident recall before start | Incident recall after start |",
+            "The headline table uses **parent alert** = `heads_up` or `delay_alert`; "
+            "`escalate` is excluded. The following parent-notified table includes "
+            "`escalate` because it is assumed to notify the parent that a dispatcher "
+            "has been alerted.",
+            "",
+            "| Policy | Parent-alert precision | Parent-alert recall | Alerts / "
+            "parent-week | Median lead (min) | Incident recall before start | "
+            "Incident recall after start |",
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -741,6 +945,39 @@ def run(
             f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
             f"{lead_text} | {before_recall:.3f} | {after_recall:.3f} |"
         )
+    lines.extend(
+        [
+            "",
+            "### [simulated] Parent-notified metric",
+            "",
+            "| Policy | Precision | Recall | Notifications / parent-week | "
+            "Median lead (min) | Incident recall before start | "
+            "Incident recall after start |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for title, outcomes, actions in test_policies:
+        metrics = _metrics(outcomes, actions, include_escalations=True)
+        lead = float(metrics["median_lead_min"])
+        lead_text = f"{lead:.2f}" if np.isfinite(lead) else "n/a"
+        before_recall, after_recall = _incident_recall_splits(
+            outcomes, actions, include_escalations=True
+        )
+        lines.append(
+            f"| [simulated] {title} | {metrics['precision']:.3f} | "
+            f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
+            f"{lead_text} | {before_recall:.3f} | {after_recall:.3f} |"
+        )
+    lines.extend(
+        _action_count_table(
+            model_configured_without_visible,
+            model_configured_with_visible,
+        )
+    )
+    lines.extend(_escalation_rule_table(model_configured_with_visible))
+    lines.extend(
+        _visible_delay_hypothesis_lines(model_configured_with_visible, cfg)
+    )
     lines.extend(
         [
             "",

@@ -65,7 +65,8 @@ def probability_late(record: StatusRecord) -> float | None:
     return None if cdf is None else 1.0 - cdf
 
 
-def _escalation_required(record: StatusRecord, cfg: BugConfig) -> bool:
+def escalation_reasons(record: StatusRecord, cfg: BugConfig) -> tuple[str, ...]:
+    """Return all fixed escalation rules triggered by one status record."""
     stage3 = cfg.stage3
     offline_expired = (
         record.offline_s is not None
@@ -81,7 +82,16 @@ def _escalation_required(record: StatusRecord, cfg: BugConfig) -> bool:
         and "final_stop" in record.signals
         and record.child_status == "unknown"
     )
-    return offline_expired or delay_expired or safety_reason or unknown_at_final_stop
+    reasons: list[str] = []
+    if offline_expired:
+        reasons.append("offline")
+    if delay_expired:
+        reasons.append("delay")
+    if safety_reason:
+        reasons.append("safety_reason")
+    if unknown_at_final_stop:
+        reasons.append("unknown_at_final_stop")
+    return tuple(reasons)
 
 
 def _visible_delay(record: StatusRecord) -> bool:
@@ -112,7 +122,7 @@ def decide(
         raise ValueError("StatusRecord.ts must be timezone-aware")
     record_in.p_late = probability_late(record_in)
 
-    if _escalation_required(record_in, cfg):
+    if escalation_reasons(record_in, cfg):
         action: Action = "escalate"
     elif record_in.data_state in {"offline", "suspect"}:
         action = "status_unknown"

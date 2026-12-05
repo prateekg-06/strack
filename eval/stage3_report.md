@@ -106,13 +106,55 @@ Sweep p_late_alert from 0.40 to 0.90 and p_late_heads_up from 0.20 to 0.60 (in 0
 
 ## [simulated] One-time TEST results
 
-| Policy | Precision | Recall | Alerts / parent-week | Median lead (min) | Incident recall before start | Incident recall after start |
+The headline table uses **parent alert** = `heads_up` or `delay_alert`; `escalate` is excluded. The following parent-notified table includes `escalate` because it is assumed to notify the parent that a dispatcher has been alerted.
+
+| Policy | Parent-alert precision | Parent-alert recall | Alerts / parent-week | Median lead (min) | Incident recall before start | Incident recall after start |
 |---|---:|---:|---:|---:|---:|---:|
 | [simulated] Configured thresholds, visible-delay rule off | 0.887 | 0.913 | 3.68 | 29.17 | 0.493 | 0.583 |
 | [simulated] Configured thresholds, visible-delay rule on | 0.887 | 0.913 | 3.68 | 29.17 | 0.493 | 0.583 |
 | [simulated] Configured fallback (0.60, 0.35), visible rule on | 0.887 | 0.913 | 3.68 | 29.17 | 0.493 | 0.583 |
 | [simulated] Delay_alert-only, configured fallback (0.60, 0.35), visible rule on | 0.987 | 0.870 | 3.10 | 29.50 | 0.451 | 0.583 |
 | [simulated] Naive current-delay rule | 1.000 | 0.779 | 1.58 | 12.00 | 0.225 | 0.983 |
+
+### [simulated] Parent-notified metric
+
+| Policy | Precision | Recall | Notifications / parent-week | Median lead (min) | Incident recall before start | Incident recall after start |
+|---|---:|---:|---:|---:|---:|---:|
+| [simulated] Configured thresholds, visible-delay rule off | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
+| [simulated] Configured thresholds, visible-delay rule on | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
+| [simulated] Configured fallback (0.60, 0.35), visible rule on | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
+| [simulated] Delay_alert-only, configured fallback (0.60, 0.35), visible rule on | 0.987 | 0.870 | 3.10 | 29.50 | 0.451 | 0.583 |
+| [simulated] Naive current-delay rule | 1.000 | 0.779 | 1.58 | 12.00 | 0.225 | 0.983 |
+## [simulated] TEST action counts on late prediction points
+
+Counts are `decide()` actions, not parent-alert counts. Reported for both configured-threshold model policies so escalation precedence is visible.
+
+| Run group | Visible-delay rule | Late points | none | heads_up | delay_alert | status_unknown | escalate |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [simulated] Incident before start | off | 331 | 250 | 9 | 72 | 0 | 0 |
+| [simulated] Incident before start | on | 331 | 250 | 9 | 72 | 0 | 0 |
+| [simulated] Incident after start | off | 222 | 79 | 1 | 57 | 0 | 85 |
+| [simulated] Incident after start | on | 222 | 79 | 1 | 57 | 0 | 85 |
+| [simulated] No incident | off | 1051 | 642 | 24 | 385 | 0 | 0 |
+| [simulated] No incident | on | 1051 | 642 | 24 | 385 | 0 | 0 |
+## [simulated] TEST escalation-rule attribution
+
+A record can trigger multiple fixed rules; per-rule counts may therefore overlap. Counts below are records on which `decide()` returned `escalate`.
+
+| Fixed rule | Escalate actions attributed |
+|---|---:|
+| [simulated] Any rule | 85 |
+| [simulated] Offline silence | 0 |
+| [simulated] Delay beyond configured limit | 85 |
+| [simulated] Safety reason | 0 |
+| [simulated] Unknown child status at final stop | 0 |
+
+## [simulated] Escalation artifact diagnosis
+
+[simulated] Late incident points after start: 222; delay-rule escalations: 85; of those, 85 had a current-delay baseline already beyond window_end and 85 also met the configured p_late alert threshold. Visible-delay-only cases pre-empted by escalation (visible baseline late, but p_late below threshold): 0.
+[simulated] Parent-alert recall on those points: 0.583; parent-notified recall including escalations: 0.983.
+[simulated] The escalation/accounting hypothesis is supported: `decide()` returns `escalate` before alert rules, and the parent-alert metric excluded those actions.
+[simulated] There were no visible-delay-only cases pre-empted here; where delay escalations had a visible-late baseline, the probability branch also met its alert threshold. Thus the recall gap is caused by excluding escalation from parent-alert accounting, not by a missing visible-delay-only action in this TEST slice.
 
 Incident recalls split individual prediction points by prediction_time relative to that run's earliest incident start_ts; incident labels are evaluation-only and never model or Stage 3 inputs.
 

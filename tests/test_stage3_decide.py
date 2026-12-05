@@ -8,7 +8,7 @@ import pytest
 
 from bug.config import load_config
 from bug.schema import AlertHistory, StatusRecord
-from bug.stage3_decide import decide, probability_late
+from bug.stage3_decide import decide, escalation_reasons, probability_late
 
 NOW = datetime(2025, 1, 1, 7, tzinfo=UTC)
 CFG = load_config("config/bug_config.yaml")
@@ -133,6 +133,25 @@ def test_fixed_escalation_rules_and_strict_boundaries(
     result = decide(_record(**changes), AlertHistory(), CFG)  # type: ignore[arg-type]
 
     assert result.action == expected
+
+
+def test_escalation_reasons_reports_every_triggered_fixed_rule() -> None:
+    record = _record(
+        data_state="offline",
+        offline_s=601,
+        delay_s=1201,
+        mode="afternoon_dropoff",
+        child_status="unknown",
+        reason_code="safety",
+        signals=["final_stop"],
+    )
+
+    assert escalation_reasons(record, CFG) == (
+        "offline",
+        "delay",
+        "safety_reason",
+        "unknown_at_final_stop",
+    )
 
 
 def test_cooldown_suppresses_alert_but_escalation_bypasses_it() -> None:

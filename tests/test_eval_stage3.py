@@ -55,3 +55,37 @@ def test_action_metric_filters_actions_and_counts_early_late_cases_once() -> Non
     assert combined["precision"] == 1
     assert combined["recall"] == 0.5
     assert combined["late_alerted_5m_share"] == 0.5
+
+
+def test_parent_notified_metric_counts_escalation_as_a_notification() -> None:
+    actual = datetime(2025, 1, 1, 8, tzinfo=UTC)
+    rows = [
+        {
+            "case_key": ("bus", "date", "stop1"),
+            "bus_id": "bus",
+            "stop_id": "stop1",
+            "date": date(2025, 1, 1),
+            "actual": actual,
+            "alert_ts": actual - timedelta(minutes=5),
+            "late": True,
+            "action": "escalate",
+        },
+        {
+            "case_key": ("bus", "date", "stop2"),
+            "bus_id": "bus",
+            "stop_id": "stop2",
+            "date": date(2025, 1, 1),
+            "actual": actual,
+            "alert_ts": actual - timedelta(minutes=5),
+            "late": True,
+            "action": "none",
+        },
+    ]
+
+    parent_alert = _metrics(rows)
+    parent_notified = _metrics(rows, include_escalations=True)
+
+    assert parent_alert["recall"] == 0
+    assert parent_notified["precision"] == 1
+    assert parent_notified["recall"] == 0.5
+    assert parent_notified["alerts_per_parent_week"] == 0.5
