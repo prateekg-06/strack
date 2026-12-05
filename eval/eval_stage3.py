@@ -75,10 +75,15 @@ def _metrics(
     notified_actions = set(_ACTIONS)
     if include_escalations:
         notified_actions.add("escalate")
+    selected_actions = notified_actions
+    if actions is not None:
+        selected_actions = set(actions)
+        if include_escalations:
+            selected_actions.add("escalate")
+        selected_actions &= notified_actions
     selected = [
         row for row in rows
-        if row["action"] in notified_actions
-        and (actions is None or row["action"] in actions)
+        if row["action"] in selected_actions
     ]
     true_alerts = [row for row in selected if row["late"]]
     alerted_late = {row["case_key"] for row in true_alerts}
@@ -968,6 +973,49 @@ def run(
             f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
             f"{lead_text} | {before_recall:.3f} | {after_recall:.3f} |"
         )
+    delay_only_before_fix = _metrics(
+        model_validation_selected, {"delay_alert"}
+    )
+    delay_only_after_fix = _metrics(
+        model_validation_selected,
+        {"delay_alert"},
+        include_escalations=True,
+    )
+    before_fix_incident_recall = _incident_recall_splits(
+        model_validation_selected, {"delay_alert"}
+    )
+    after_fix_incident_recall = _incident_recall_splits(
+        model_validation_selected,
+        {"delay_alert"},
+        include_escalations=True,
+    )
+    lines.extend(
+        [
+            "",
+            "### [simulated] Delay_alert-only reporting correction",
+            "",
+            "Delay_alert-only suppresses `heads_up`; it does not suppress escalation. "
+            "Before the fix, the action filter also excluded `escalate` from the "
+            "parent-notified metric. Corrected parent-notified values retain both "
+            "`delay_alert` and `escalate`.",
+            "",
+            "| Metric | Before fix (delay_alert only) | After fix (delay_alert + escalate) |",
+            "|---|---:|---:|",
+            f"| Precision | {delay_only_before_fix['precision']:.3f} | "
+            f"{delay_only_after_fix['precision']:.3f} |",
+            f"| Recall | {delay_only_before_fix['recall']:.3f} | "
+            f"{delay_only_after_fix['recall']:.3f} |",
+            f"| Alerts / parent-week | "
+            f"{delay_only_before_fix['alerts_per_parent_week']:.2f} | "
+            f"{delay_only_after_fix['alerts_per_parent_week']:.2f} |",
+            f"| Median lead (min) | {delay_only_before_fix['median_lead_min']:.2f} | "
+            f"{delay_only_after_fix['median_lead_min']:.2f} |",
+            f"| Incident recall before start | "
+            f"{before_fix_incident_recall[0]:.3f} | {after_fix_incident_recall[0]:.3f} |",
+            f"| Incident recall after start | "
+            f"{before_fix_incident_recall[1]:.3f} | {after_fix_incident_recall[1]:.3f} |",
+        ]
+    )
     lines.extend(
         _action_count_table(
             model_configured_without_visible,

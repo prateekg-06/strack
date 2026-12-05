@@ -123,8 +123,21 @@ The headline table uses **parent alert** = `heads_up` or `delay_alert`; `escalat
 | [simulated] Configured thresholds, visible-delay rule off | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
 | [simulated] Configured thresholds, visible-delay rule on | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
 | [simulated] Configured fallback (0.60, 0.35), visible rule on | 0.900 | 0.965 | 4.18 | 28.67 | 0.493 | 0.983 |
-| [simulated] Delay_alert-only, configured fallback (0.60, 0.35), visible rule on | 0.987 | 0.870 | 3.10 | 29.50 | 0.451 | 0.583 |
+| [simulated] Delay_alert-only, configured fallback (0.60, 0.35), visible rule on | 0.988 | 0.926 | 3.61 | 28.75 | 0.451 | 0.983 |
 | [simulated] Naive current-delay rule | 1.000 | 0.779 | 1.58 | 12.00 | 0.225 | 0.983 |
+
+### [simulated] Delay_alert-only reporting correction
+
+Delay_alert-only suppresses `heads_up`; it does not suppress escalation. Before the fix, the action filter also excluded `escalate` from the parent-notified metric. Corrected parent-notified values retain both `delay_alert` and `escalate`.
+
+| Metric | Before fix (delay_alert only) | After fix (delay_alert + escalate) |
+|---|---:|---:|
+| Precision | 0.987 | 0.988 |
+| Recall | 0.870 | 0.926 |
+| Alerts / parent-week | 3.10 | 3.61 |
+| Median lead (min) | 29.50 | 28.75 |
+| Incident recall before start | 0.451 | 0.451 |
+| Incident recall after start | 0.583 | 0.983 |
 ## [simulated] TEST action counts on late prediction points
 
 Counts are `decide()` actions, not parent-alert counts. Reported for both configured-threshold model policies so escalation precedence is visible.
