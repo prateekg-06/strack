@@ -14,6 +14,7 @@ def test_load_valid_config() -> None:
     config = load_config(PROJECT_ROOT / "config" / "bug_config.yaml")
 
     assert config.stage1.offline_after_s == 300
+    assert config.stage2.conformal_coverage == 0.8
     assert config.stage3.p_late_heads_up < config.stage3.p_late_alert
     assert (
         config.stage1.stale_after_s
@@ -48,6 +49,10 @@ def test_missing_key_fails_loudly(tmp_path: Path) -> None:
                 offline_after_s=300,
             ),
             "stale_after_s",
+        ),
+        (
+            lambda raw: raw["stage2"].update(conformal_coverage=1.0),
+            "conformal_coverage",
         ),
     ],
 )

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 
-from bug.schema import require_utc
+from bug.schema import Ping, require_utc
 
 _SUPPORTED_FEATURES = {
     "hour",
@@ -38,6 +38,20 @@ def _timestamp(row: object, name: str) -> datetime | None:
     if normalized is None:
         raise ValueError(f"{name} must be timezone-aware")
     return normalized
+
+
+def pings_as_of(pings: Sequence[Ping], prediction_time: datetime) -> list[Ping]:
+    """Return pings available at prediction time, sorted chronologically.
+
+    Naive prediction times fail explicitly; future pings are excluded.
+    """
+    utc_prediction = require_utc(prediction_time, "prediction_time")
+    if utc_prediction is None:
+        raise ValueError("prediction_time must be timezone-aware")
+    return sorted(
+        (ping for ping in pings if ping.ts <= utc_prediction),
+        key=lambda ping: ping.ts,
+    )
 
 
 def _historical_segment_means(train_rows: list[object]) -> dict[Any, list[tuple[datetime, float]]]:

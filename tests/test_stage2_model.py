@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bug.stage2_predict.features import build_features
+from bug.schema import Ping
+from bug.stage2_predict.features import build_features, pings_as_of
 from bug.stage2_predict.model import predict_model, predict_stage2, train_model
 
 
@@ -71,6 +72,51 @@ def test_features_reject_nonfresh_and_future_available_data() -> None:
             }],
             ["speed_kmh"],
         )
+
+
+def test_model_prediction_is_unchanged_when_future_pings_are_removed_or_shuffled() -> None:
+    prediction_time = datetime(2025, 1, 1, 7, tzinfo=UTC)
+    past = [
+        Ping("bus", prediction_time - timedelta(seconds=20), 12.0, 77.0, 15, 0, 5),
+        Ping("bus", prediction_time, 12.0, 77.0, 20, 0, 5),
+    ]
+    future = [
+        Ping("bus", prediction_time + timedelta(seconds=10), 12.0, 77.0, 30, 0, 5),
+        Ping("bus", prediction_time + timedelta(seconds=20), 12.0, 77.0, 40, 0, 5),
+    ]
+    names = ["speed_kmh", "current_delay_s", "stops_remaining"]
+    training = pd.DataFrame(
+        {
+            "speed_kmh": np.arange(60, dtype=float),
+            "current_delay_s": np.arange(60, dtype=float) * 2,
+            "stops_remaining": np.arange(60, dtype=float) % 8,
+        }
+    )
+    model = train_model(
+        training,
+        np.arange(60, dtype=float) * 3,
+        (0.1, 0.5, 0.9),
+        {"n_estimators": 20, "min_child_samples": 3},
+    )
+
+    def prediction(pings: list[Ping]) -> tuple[float, float, float]:
+        available = pings_as_of(pings, prediction_time)
+        row = {
+            "data_state": "fresh",
+            "prediction_time": prediction_time,
+            "speed_kmh": available[-1].speed_kmh,
+            "current_delay_s": sum(ping.speed_kmh for ping in available),
+            "stops_remaining": 3,
+        }
+        features = build_features([row], names)
+        p10, p50, p90 = predict_model(model, features)
+        return float(p10[0]), float(p50[0]), float(p90[0])
+
+    original = prediction(past + future)
+    removed = prediction(past)
+    shuffled = prediction(past + list(reversed(future)))
+
+    assert original == removed == shuffled
 
 
 def test_quantile_models_train_and_predictions_are_ordered() -> None:

@@ -24,6 +24,7 @@ class Stage2Config:
     stale_range_widened: bool
     features: list[str]
     stop_radius_m: float
+    conformal_coverage: float
     use_model: bool = False
 
 
@@ -92,8 +93,11 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
         stale_range_widened=_required_bool(stage2, "stale_range_widened", "stage2"),
         features=_required_string_list(stage2, "features", "stage2"),
         stop_radius_m=_required_float(stage2, "stop_radius_m", "stage2"),
+        conformal_coverage=_required_float(stage2, "conformal_coverage", "stage2"),
         use_model=bool(stage2.get("use_model", False)),
     )
+    if not 0.0 < stage2_config.conformal_coverage < 1.0:
+        raise ValueError("stage2.conformal_coverage must be between 0 and 1")
     stage3_config = Stage3Config(
         pickup_window_min=_required_int(stage3, "pickup_window_min", "stage3"),
         p_late_alert=_required_float(stage3, "p_late_alert", "stage3"),
