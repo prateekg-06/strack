@@ -70,6 +70,7 @@ class ParentContext:
 - Suspect and Offline records have no ETA.
 - Build `p_late` from a piecewise-linear CDF through `(eta_p10, 0.1)`, `(eta_p50, 0.5)`, and `(eta_p90, 0.9)`.
 - Extrapolate linearly in both tails and clip CDF values to `[0, 1]`; set `p_late = 1 - CDF(window_end)`.
+- On Fresh data, emit `delay_alert` when `scheduled_arrival + current_delay_s` is strictly later than `window_end`, regardless of `p_late`; cooldown and boarded suppression still apply.
 
 ## Metrics
 | Stage | Metric | Target (hypothesis) |
@@ -84,3 +85,4 @@ class ParentContext:
 - Tag every result `[simulated]` or `[real]`.
 - Always report the baseline next to the model.
 - Report failures and limits in `eval/REPORT.md`.
+- Select Stage 3 alert and heads-up thresholds on validation days only; never choose thresholds using TEST results.

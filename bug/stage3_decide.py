@@ -84,10 +84,22 @@ def _escalation_required(record: StatusRecord, cfg: BugConfig) -> bool:
     return offline_expired or delay_expired or safety_reason or unknown_at_final_stop
 
 
+def _visible_delay(record: StatusRecord) -> bool:
+    """Return whether a fresh observed-delay baseline is beyond the pickup window."""
+    if record.data_state != "fresh" or record.current_delay_s is None:
+        return False
+    baseline_p50 = record.scheduled_arrival + timedelta(
+        seconds=record.current_delay_s
+    )
+    return baseline_p50 > record.window_end
+
+
 def decide(
     record_in: StatusRecord,
     alert_history: AlertHistory,
     cfg: BugConfig,
+    *,
+    visible_delay_rule: bool = True,
 ) -> StatusRecord:
     """Calculate p_late and return fixed-rule alert action and next update time.
 
@@ -104,14 +116,25 @@ def decide(
         action: Action = "escalate"
     elif record_in.data_state in {"offline", "suspect"}:
         action = "status_unknown"
-    elif record_in.p_late is None:
-        action = "none"
     elif record_in.data_state == "stale":
         action = (
             "heads_up"
-            if record_in.p_late >= cfg.stage3.p_late_heads_up
+            if record_in.p_late is not None
+            and record_in.p_late >= cfg.stage3.p_late_heads_up
             else "none"
         )
+    elif visible_delay_rule and _visible_delay(record_in):
+        if record_in.mode == "morning_pickup" and record_in.child_status == "boarded":
+            action = (
+                "heads_up"
+                if record_in.p_late is not None
+                and record_in.p_late >= cfg.stage3.p_late_heads_up
+                else "none"
+            )
+        else:
+            action = "delay_alert"
+    elif record_in.p_late is None:
+        action = "none"
     elif record_in.p_late >= cfg.stage3.p_late_alert:
         if record_in.mode == "morning_pickup" and record_in.child_status == "boarded":
             action = "heads_up" if record_in.p_late >= cfg.stage3.p_late_heads_up else "none"

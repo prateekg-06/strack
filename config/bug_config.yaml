@@ -17,6 +17,8 @@ stage2:
   features: [hour, weekday, speed_kmh, stops_remaining, segment_mean_tt, weather_code, current_delay_s]
 stage3:
   pickup_window_min: 5      # +/- minutes around scheduled time
+  # Validation sweep found no pair meeting precision >= 0.80 and <= 3 alerts/parent-week.
+  # Retain the configured thresholds as required by the fallback rule.
   p_late_alert: 0.6
   p_late_heads_up: 0.35
   cooldown_s: 600

@@ -26,8 +26,11 @@ from eval.eval_stage2_model import (
 )
 
 _ACTIONS = ("delay_alert", "heads_up")
-_VALIDATION_THRESHOLDS = tuple(
-    sorted({round(float(value), 2) for value in np.arange(0.1, 1.0, 0.05)})
+_VALIDATION_ALERT_THRESHOLDS = tuple(
+    round(float(value), 2) for value in np.arange(0.4, 0.901, 0.05)
+)
+_VALIDATION_HEADS_UP_THRESHOLDS = tuple(
+    round(float(value), 2) for value in np.arange(0.2, 0.601, 0.05)
 )
 
 
@@ -100,6 +103,64 @@ def _metrics(
     }
 
 
+def _incident_recall_splits(
+    rows: list[dict[str, Any]],
+    actions: set[str] | None = None,
+) -> tuple[float, float]:
+    """Return incident-run recall before and after the recorded incident start."""
+    incident_rows = [row for row in rows if row["incident"]]
+    before = [
+        row for row in incident_rows
+        if row["incident_start_ts"] is not None
+        and row["prediction_time"] < row["incident_start_ts"]
+    ]
+    after = [
+        row for row in incident_rows
+        if row["incident_start_ts"] is not None
+        and row["prediction_time"] >= row["incident_start_ts"]
+    ]
+    return (
+        float(_metrics(before, actions)["recall"]),
+        float(_metrics(after, actions)["recall"]),
+    )
+
+
+def _two_threshold_sweep_lines(
+    sweep: list[tuple[float, float, dict[str, Any], dict[str, Any]]],
+    selected_pair: tuple[float, float],
+    selected_by_rule: bool,
+) -> list[str]:
+    lines = [
+        "## [simulated] Validation-only two-threshold sweep",
+        "",
+        "[simulated] The visible-delay rule is enabled for every validation candidate. "
+        "Before computing TEST metrics, choose the pair with the highest combined "
+        "parent-alert recall among pairs with precision >= 0.80 and alerts/parent-week "
+        "<= 3.0. Ties prefer higher precision, then fewer alerts/parent-week, then the "
+        "higher alert threshold and higher heads-up threshold. If no pair qualifies, "
+        "retain both configured values. TEST does not affect selection.",
+        "",
+        "| p_late_alert | p_late_heads_up | Combined precision | Combined recall | "
+        "Combined alerts / parent-week | delay_alert precision | delay_alert recall | "
+        "delay_alerts / parent-week |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for alert, heads_up, combined, delay_only in sweep:
+        selected = (
+            " **selected**"
+            if selected_by_rule and (alert, heads_up) == selected_pair
+            else ""
+        )
+        lines.append(
+            f"| [simulated] {alert:.2f}{selected} | {heads_up:.2f} | "
+            f"{combined['precision']:.3f} | {combined['recall']:.3f} | "
+            f"{combined['alerts_per_parent_week']:.2f} | "
+            f"{delay_only['precision']:.3f} | {delay_only['recall']:.3f} | "
+            f"{delay_only['alerts_per_parent_week']:.2f} |"
+        )
+    return lines
+
+
 def _record_for(
     row: dict[str, Any],
     p10: datetime | None,
@@ -153,11 +214,21 @@ def _evaluate_model_policy(
     predictions: dict[tuple[Any, ...], dict[str, Any]],
     cfg: BugConfig,
     alert_threshold: float,
+    heads_up_threshold: float | None = None,
+    visible_delay_rule: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run fixed Stage 3 decisions with a validation-selected p_late threshold."""
+    """Run Stage 3 decisions for the specified thresholds and visible-delay policy."""
     policy_cfg = replace(
         cfg,
-        stage3=replace(cfg.stage3, p_late_alert=alert_threshold),
+        stage3=replace(
+            cfg.stage3,
+            p_late_alert=alert_threshold,
+            p_late_heads_up=(
+                cfg.stage3.p_late_heads_up
+                if heads_up_threshold is None
+                else heads_up_threshold
+            ),
+        ),
     )
     history = AlertHistory()
     outcomes: list[dict[str, Any]] = []
@@ -193,17 +264,24 @@ def _evaluate_model_policy(
             policy_cfg,
             int(row["stops_remaining"]) == 1,
         )
-        result = decide(record, history, policy_cfg)
+        result = decide(
+            record,
+            history,
+            policy_cfg,
+            visible_delay_rule=visible_delay_rule,
+        )
         outcomes.append(
             {
                 "case_key": key[:3],
                 "bus_id": row["bus_id"],
                 "stop_id": row["target_stop_id"],
                 "date": row["date"],
+                "prediction_time": row["prediction_time"],
                 "remaining": int(row["stops_remaining"]),
                 "actual": row["actual_arrival"],
                 "late": row["actual_arrival"] > window_end,
                 "incident": row["incident_run"],
+                "incident_start_ts": row["incident_start_ts"],
                 "alert": result.action in _ACTIONS,
                 "action": result.action,
                 "alert_ts": row["prediction_time"],
@@ -260,8 +338,6 @@ def _evaluate_naive_policy(
     rows: list[dict[str, Any]],
     cfg: BugConfig,
     current_errors: dict[int, list[int]],
-    train_median_delay_s: float,
-    policy: str,
 ) -> list[dict[str, Any]]:
     history = AlertHistory()
     outcomes: list[dict[str, Any]] = []
@@ -277,20 +353,15 @@ def _evaluate_naive_policy(
         window_end = row["scheduled_arrival"] + timedelta(
             minutes=cfg.stage3.pickup_window_min
         )
-        if policy == "schedule_median":
-            eta = row["scheduled_arrival"] + timedelta(seconds=train_median_delay_s)
-        elif policy == "current_delay":
-            eta = predict_baseline(
-                row["scheduled_arrival"],
-                row["current_delay_s"],
-                int(row["stops_remaining"]),
-                current_errors,
-                row["data_state"],
-                int(row["stale_s"]),
-                cfg.stage1.stale_after_s,
-            ).p50
-        else:
-            raise ValueError(f"Unknown naive policy: {policy}")
+        eta = predict_baseline(
+            row["scheduled_arrival"],
+            row["current_delay_s"],
+            int(row["stops_remaining"]),
+            current_errors,
+            row["data_state"],
+            int(row["stale_s"]),
+            cfg.stage1.stale_after_s,
+        ).p50
         previous = history.get_last_alert_time(row["bus_id"], row["target_stop_id"])
         cooldown = (
             previous is not None
@@ -316,10 +387,12 @@ def _evaluate_naive_policy(
                 "bus_id": row["bus_id"],
                 "stop_id": row["target_stop_id"],
                 "date": row["date"],
+                "prediction_time": row["prediction_time"],
                 "remaining": int(row["stops_remaining"]),
                 "actual": row["actual_arrival"],
                 "late": row["actual_arrival"] > window_end,
                 "incident": row["incident_run"],
+                "incident_start_ts": row["incident_start_ts"],
                 "alert": alert,
                 "action": "delay_alert" if alert else "none",
                 "alert_ts": row["prediction_time"],
@@ -329,113 +402,14 @@ def _evaluate_naive_policy(
     return outcomes
 
 
-def _calibration_lines(title: str, rows: list[dict[str, Any]]) -> list[str]:
-    lines = [
-        f"### [simulated] {title} p_late calibration",
-        "",
-        "| Predicted p_late bucket | Cases | Observed late rate |",
-        "|---|---:|---:|",
-    ]
-    for bucket, count, rate in _late_buckets(rows):
-        formatted_rate = f"{rate:.3f}" if np.isfinite(rate) else "n/a"
-        lines.append(f"| [simulated] {bucket} | {count} | {formatted_rate} |")
-    return lines
-
-
-def _policy_lines(title: str, rows: list[dict[str, Any]]) -> list[str]:
-    metrics = _metrics(rows)
-    lead = float(metrics["median_lead_min"])
-    lead_text = f"{lead:.2f}" if np.isfinite(lead) else "n/a"
-    return [
-        f"| [simulated] {title} | {metrics['precision']:.3f} | "
-        f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
-        f"{lead_text} | {metrics['late_alerted_5m_share']:.3f} | "
-        f"{metrics['alert_count']} |"
-    ]
-
-
-def _action_lines(rows: list[dict[str, Any]]) -> list[str]:
-    lines = [
-        "| Parent alert action | Precision | Recall | Alerts per parent-week | Count |",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for title, action_set in (
-        ("delay_alert", {"delay_alert"}),
-        ("heads_up", {"heads_up"}),
-        ("combined parent alerts", set(_ACTIONS)),
-    ):
-        metric = _metrics(rows, action_set)
-        lines.append(
-            f"| [simulated] {title} | {metric['precision']:.3f} | "
-            f"{metric['recall']:.3f} | {metric['alerts_per_parent_week']:.2f} | "
-            f"{metric['alert_count']} |"
-        )
-    return lines
-
-
-def _lead_by_remaining_lines(
-    rows: list[dict[str, Any]], title: str
-) -> list[str]:
-    lines = [
-        f"### [simulated] {title}",
-        "",
-        "| Stops remaining | Median lead time (min) | True-late cases alerted >=5 min early |",
-        "|---|---:|---:|",
-    ]
-    for bucket, minimum, maximum in (
-        ("1", 1, 1),
-        ("2-3", 2, 3),
-        ("4+", 4, None),
-    ):
-        subset = [
-            row for row in rows
-            if int(row["remaining"]) >= minimum
-            and (maximum is None or int(row["remaining"]) <= maximum)
-        ]
-        metric = _metrics(subset)
-        lead = float(metric["median_lead_min"])
-        lead_text = f"{lead:.2f}" if np.isfinite(lead) else "n/a"
-        lines.append(
-            f"| [simulated] {bucket} | {lead_text} | "
-            f"{metric['late_alerted_5m_share']:.3f} |"
-        )
-    return lines
-
-
-def _threshold_sweep_lines(
-    sweep: list[tuple[float, dict[str, float | int]]],
-    selected_threshold: float,
-    target_frequency: float,
-) -> list[str]:
-    lines = [
-        "## [simulated] Validation-only p_late threshold sweep",
-        "",
-        f"[simulated] Before TEST evaluation, select the threshold with validation "
-        f"alerts-per-parent-week closest to the validation current-delay naive "
-        f"frequency (**{target_frequency:.2f}**); ties prefer higher recall, then "
-        "the higher threshold. Report TEST at both this threshold and the configured "
-        "threshold; no TEST result affects selection.",
-        "",
-        "| p_late alert threshold | Precision | Recall | Alerts per parent-week |",
-        "|---:|---:|---:|---:|",
-    ]
-    for threshold, metrics in sweep:
-        selected = " **selected**" if threshold == selected_threshold else ""
-        lines.append(
-            f"| [simulated] {threshold:.2f}{selected} | "
-            f"{metrics['precision']:.3f} | {metrics['recall']:.3f} | "
-            f"{metrics['alerts_per_parent_week']:.2f} |"
-        )
-    return lines
-
-
 def run(
     config_path: str | Path = "config/bug_config.yaml",
     routes: int = 3,
     seed: int = 42,
     report_path: str | Path = "eval/stage3_report.md",
+    validation_only: bool = False,
 ) -> dict[str, Any]:
-    """Tune the optional threshold on validation; compare selected/configured on test."""
+    """Select thresholds on validation, then optionally evaluate once on TEST."""
     cfg = load_config(config_path)
     samples = _sample_rows(config_path, routes, seed)
     day_records = [{"date": day} for day in sorted({row["date"] for row in samples})]
@@ -466,11 +440,22 @@ def run(
         raise ValueError("Train, validation tuning/calibration, and test must be non-empty")
 
     _, parameters, validation_mae, _ = _fit_candidates(
-        train, validation_tuning, cfg.stage2.features
+        train,
+        validation_tuning,
+        cfg.stage2.features,
+        residual=cfg.stage2.use_residual,
     )
     train_features = build_features(train_fresh, cfg.stage2.features, train_fresh)
     train_targets = [
-        (row["actual_arrival"] - row["scheduled_arrival"]).total_seconds()
+        (
+            row["actual_arrival"]
+            - (
+                row["scheduled_arrival"]
+                + timedelta(seconds=int(row["current_delay_s"] or 0))
+            )
+            if cfg.stage2.use_residual
+            else row["actual_arrival"] - row["scheduled_arrival"]
+        ).total_seconds()
         for row in train_fresh
     ]
     model = train_model(
@@ -480,7 +465,8 @@ def run(
         calibration_fresh, cfg.stage2.features, train_fresh
     )
     calibration_predictions = _model_rows(
-        model, calibration_fresh, calibration_features
+        model, calibration_fresh, calibration_features,
+        residual=cfg.stage2.use_residual,
     )
     conformal_offset = _conformal_offset(
         calibration_predictions, cfg.stage2.conformal_coverage
@@ -491,7 +477,12 @@ def run(
         validation_fresh, cfg.stage2.features, train_fresh
     )
     validation_model_predictions = _apply_conformal_offset(
-        _model_rows(model, validation_fresh, validation_features),
+        _model_rows(
+            model,
+            validation_fresh,
+            validation_features,
+            residual=cfg.stage2.use_residual,
+        ),
         conformal_offset,
     )
     validation_prediction_map = _forecast_map(
@@ -502,47 +493,105 @@ def run(
         cfg,
         cfg.stage2.use_model,
     )
-    validation_current = _evaluate_naive_policy(
-        validation_tuning + validation_calibration,
-        cfg,
-        current_errors,
-        float(np.median(train_targets)),
-        "current_delay",
-    )
-    validation_outcomes_by_threshold = {
-        threshold: _evaluate_model_policy(
-            validation_tuning + validation_calibration,
+    validation_rows = validation_tuning + validation_calibration
+    validation_outcomes_by_pair = {
+        (alert, heads_up): _evaluate_model_policy(
+            validation_rows,
             validation_prediction_map,
             cfg,
-            threshold,
+            alert,
+            heads_up,
+            visible_delay_rule=True,
         )
-        for threshold in sorted(
-            set(_VALIDATION_THRESHOLDS) | {cfg.stage3.p_late_alert}
-        )
+        for alert in _VALIDATION_ALERT_THRESHOLDS
+        for heads_up in _VALIDATION_HEADS_UP_THRESHOLDS
+        if heads_up < alert
     }
     validation_sweep = [
-        (threshold, _metrics(outcomes))
-        for threshold, outcomes in validation_outcomes_by_threshold.items()
+        (
+            alert,
+            heads_up,
+            _metrics(outcomes),
+            _metrics(outcomes, {"delay_alert"}),
+        )
+        for (alert, heads_up), outcomes in validation_outcomes_by_pair.items()
     ]
-    target_frequency = float(_metrics(validation_current)["alerts_per_parent_week"])
-    selected_threshold = min(
-        validation_sweep,
-        key=lambda pair: (
-            abs(float(pair[1]["alerts_per_parent_week"]) - target_frequency),
-            -float(pair[1]["recall"]),
-            abs(pair[0] - cfg.stage3.p_late_alert),
-            -pair[0],
-        ),
-    )[0]
-    selected_validation_frequency = float(
-        _metrics(validation_outcomes_by_threshold[selected_threshold])[
-            "alerts_per_parent_week"
-        ]
+    qualifying_pairs = [
+        (alert, heads_up, combined)
+        for alert, heads_up, combined, _ in validation_sweep
+        if float(combined["precision"]) >= 0.80
+        and float(combined["alerts_per_parent_week"]) <= 3.0
+    ]
+    selected_by_rule = bool(qualifying_pairs)
+    if qualifying_pairs:
+        selected_alert, selected_heads_up, _ = min(
+            qualifying_pairs,
+            key=lambda candidate: (
+                -float(candidate[2]["recall"]),
+                -float(candidate[2]["precision"]),
+                float(candidate[2]["alerts_per_parent_week"]),
+                -candidate[0],
+                -candidate[1],
+            ),
+        )
+    else:
+        selected_alert = cfg.stage3.p_late_alert
+        selected_heads_up = cfg.stage3.p_late_heads_up
+    selected_pair = (selected_alert, selected_heads_up)
+    if selected_pair not in validation_outcomes_by_pair:
+        validation_outcomes_by_pair[selected_pair] = _evaluate_model_policy(
+            validation_rows,
+            validation_prediction_map,
+            cfg,
+            selected_alert,
+            selected_heads_up,
+            visible_delay_rule=True,
+        )
+    selected_validation_metrics = _metrics(
+        validation_outcomes_by_pair[selected_pair]
     )
+
+    if validation_only:
+        validation_lines = [
+            "# Stage 3 Validation-Only Threshold Selection",
+            "",
+            f"[simulated] Validation tuning days: {len(tuning_days)}; "
+            f"calibration days: {len(calibration_days)}.",
+            "[simulated] Decision rule: choose the pair with highest validation recall "
+            "among pairs with precision >= 0.80 and alerts/parent-week <= 3.0; ties "
+            "prefer precision, lower alert frequency, then higher thresholds. If none "
+            "qualifies, keep configured values.",
+            (
+                f"[simulated] Selected validation pair: p_late_alert={selected_alert:.2f}, "
+                f"p_late_heads_up={selected_heads_up:.2f}; validation precision="
+                f"{selected_validation_metrics['precision']:.3f}, recall="
+                f"{selected_validation_metrics['recall']:.3f}, alerts/parent-week="
+                f"{selected_validation_metrics['alerts_per_parent_week']:.2f}."
+                if selected_by_rule
+                else "[simulated] No pair qualifies; keeping configured thresholds."
+            ),
+        ]
+        validation_lines.extend(
+            _two_threshold_sweep_lines(
+                validation_sweep, selected_pair, selected_by_rule
+            )
+        )
+        print("\n".join(validation_lines))
+        return {
+            "selected_pair": selected_pair,
+            "selected_by_rule": selected_by_rule,
+            "validation_sweep": validation_sweep,
+            "validation_metrics": selected_validation_metrics,
+        }
 
     test_features = build_features(test_fresh, cfg.stage2.features, train_fresh)
     test_predictions = _apply_conformal_offset(
-        _model_rows(model, test_fresh, test_features),
+        _model_rows(
+            model,
+            test_fresh,
+            test_features,
+            residual=cfg.stage2.use_residual,
+        ),
         conformal_offset,
     )
     test_prediction_map = _forecast_map(
@@ -553,36 +602,50 @@ def run(
         cfg,
         cfg.stage2.use_model,
     )
-    model_configured = _evaluate_model_policy(
-        test, test_prediction_map, cfg, cfg.stage3.p_late_alert
+    model_configured_without_visible = _evaluate_model_policy(
+        test,
+        test_prediction_map,
+        cfg,
+        cfg.stage3.p_late_alert,
+        cfg.stage3.p_late_heads_up,
+        visible_delay_rule=False,
+    )
+    model_configured_with_visible = _evaluate_model_policy(
+        test,
+        test_prediction_map,
+        cfg,
+        cfg.stage3.p_late_alert,
+        cfg.stage3.p_late_heads_up,
+        visible_delay_rule=True,
     )
     model_validation_selected = _evaluate_model_policy(
-        test, test_prediction_map, cfg, selected_threshold
-    )
-    schedule_naive = _evaluate_naive_policy(
         test,
+        test_prediction_map,
         cfg,
-        current_errors,
-        float(np.median(train_targets)),
-        "schedule_median",
+        selected_alert,
+        selected_heads_up,
+        visible_delay_rule=True,
     )
     current_naive = _evaluate_naive_policy(
         test,
         cfg,
         current_errors,
-        float(np.median(train_targets)),
-        "current_delay",
     )
     test_results = {
-        "model_configured": model_configured,
+        "model_configured_without_visible": model_configured_without_visible,
+        "model_configured_with_visible": model_configured_with_visible,
         "model_validation_selected": model_validation_selected,
-        "schedule_median": schedule_naive,
         "current_delay": current_naive,
     }
-    validation_results = {
-        "model": validation_outcomes_by_threshold[selected_threshold],
-        "current_delay": validation_current,
-    }
+    incident_range_rows = [
+        row for row in test_predictions if row["incident_run"]
+    ]
+    incident_range_coverage = (
+        sum(row["p10"] <= row["actual"] <= row["p90"] for row in incident_range_rows)
+        / len(incident_range_rows)
+        if incident_range_rows
+        else float("nan")
+    )
 
     lines = [
         "# Stage 3 Decision Evaluation",
@@ -591,6 +654,7 @@ def run(
         f"[simulated] TEST dates: `{min(test_set)}` through `{max(test_set)}`.",
         f"[simulated] Validation split is divided into {len(tuning_days)} tuning "
         f"days and {len(calibration_days)} conformal calibration days.",
+        f"[simulated] Stage 2 model uses residual target: `{cfg.stage2.use_residual}`.",
         f"[simulated] Model MAE on tuning validation: **{validation_mae:.2f} min**; "
         f"calibrated range expansion from calibration days: **{conformal_offset / 60:.2f} min**.",
         "",
@@ -601,116 +665,90 @@ def run(
         "",
         "## [simulated] Threshold choice rule (defined before TEST)",
         "",
-        f"Choose from the fixed threshold sweep using VALIDATION days only: the threshold "
-        f"whose alerts per parent-week is closest to the current-delay naive validation "
-        f"rate (**{target_frequency:.2f}**). Ties prefer higher recall, then the threshold "
-        "closest to the configured value, then the higher threshold. Evaluate TEST at "
-        "this selected threshold and the unchanged configured "
-        f"threshold (`{cfg.stage3.p_late_alert}`). Do not alter config thresholds or use "
-        "TEST for threshold selection. The validation-selected value is reported only "
-        "for evaluation and is not written into config.",
-        f"[simulated] Closest validation rate achieved: "
-        f"**{selected_validation_frequency:.2f} alerts/parent-week**, "
-        f"{abs(selected_validation_frequency - target_frequency):.2f} from the naive "
-        "current-delay target; the fixed `p_late_heads_up` rule keeps combined alerts "
-        "above that target across the sweep.",
-        "",
-        "| Predictor threshold | Precision | Recall | Alerts per parent-week |",
-        "|---|---:|---:|---:|",
+        "Sweep p_late_alert from 0.40 to 0.90 and p_late_heads_up from 0.20 to 0.60 "
+        "(in 0.05 increments, always requiring heads-up < alert), with the visible-delay "
+        "rule enabled. Select the pair with highest validation recall subject to "
+        "precision >= 0.80 and alerts/parent-week <= 3.0. Ties prefer higher precision, "
+        "then fewer alerts, then higher thresholds. If none qualifies, keep configured "
+        "values. This rule is applied before the single TEST evaluation; TEST does not "
+        "influence selection.",
+        (
+            f"[simulated] Validation selected p_late_alert={selected_alert:.2f}, "
+            f"p_late_heads_up={selected_heads_up:.2f}; validation precision="
+            f"{selected_validation_metrics['precision']:.3f}, recall="
+            f"{selected_validation_metrics['recall']:.3f}, alerts/parent-week="
+            f"{selected_validation_metrics['alerts_per_parent_week']:.2f}."
+            if selected_by_rule
+            else "[simulated] No validation pair qualified; configured values were retained."
+        ),
     ]
-    for threshold, metrics in validation_sweep:
-        suffix = " (validation-selected)" if threshold == selected_threshold else ""
-        lines.append(
-            f"| [simulated] p_late >= {threshold:.2f}{suffix} | "
-            f"{metrics['precision']:.3f} | {metrics['recall']:.3f} | "
-            f"{metrics['alerts_per_parent_week']:.2f} |"
-        )
+    lines.extend(
+        _two_threshold_sweep_lines(validation_sweep, selected_pair, selected_by_rule)
+    )
 
+    test_policies: list[tuple[str, list[dict[str, Any]], set[str] | None]] = [
+        (
+            "Configured thresholds, visible-delay rule off",
+            model_configured_without_visible,
+            None,
+        ),
+        (
+            "Configured thresholds, visible-delay rule on",
+            model_configured_with_visible,
+            None,
+        ),
+        (
+            (
+                f"Validation-selected ({selected_alert:.2f}, {selected_heads_up:.2f}), "
+                "visible rule on"
+                if selected_by_rule
+                else f"Configured fallback ({selected_alert:.2f}, {selected_heads_up:.2f}), "
+                "visible rule on"
+            ),
+            model_validation_selected,
+            None,
+        ),
+        (
+            (
+                f"Delay_alert-only, validation-selected ({selected_alert:.2f}, "
+                f"{selected_heads_up:.2f}), visible rule on"
+                if selected_by_rule
+                else f"Delay_alert-only, configured fallback ({selected_alert:.2f}, "
+                f"{selected_heads_up:.2f}), visible rule on"
+            ),
+            model_validation_selected,
+            {"delay_alert"},
+        ),
+        ("Naive current-delay rule", current_naive, None),
+    ]
     lines.extend(
         [
             "",
-            "## [simulated] Overall TEST comparison",
+            "## [simulated] One-time TEST results",
             "",
-            "| Predictor | Precision | Recall | Alerts per parent-week | "
-            "Median lead (min) | >=5 min early share | Alert count |",
+            "| Policy | Precision | Recall | Alerts / parent-week | Median lead (min) | "
+            "Incident recall before start | Incident recall after start |",
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for key, title in (
-        ("model_configured", f"Model, configured p_late >= {cfg.stage3.p_late_alert:.2f}"),
-        (
-            "model_validation_selected",
-            f"Model, validation-selected p_late >= {selected_threshold:.2f}",
-        ),
-        ("schedule_median", "Naive schedule + train-median delay"),
-        ("current_delay", "Naive current-delay baseline"),
-    ):
-        lines.extend(_policy_lines(title, test_results[key]))
-
-    lines.extend(["", "## [simulated] Action-specific TEST metrics", ""])
-    lines.extend(
-        [
-            "| Model threshold / action | Precision | Recall | Alerts per parent-week | Count |",
-            "|---|---:|---:|---:|---:|",
-        ]
-    )
-    for label, results in (
-        (f"Configured {cfg.stage3.p_late_alert:.2f}", model_configured),
-        (f"Validation-selected {selected_threshold:.2f}", model_validation_selected),
-    ):
-        for action_label, action_set in (
-            ("delay_alert", {"delay_alert"}),
-            ("heads_up", {"heads_up"}),
-            ("combined parent alerts", set(_ACTIONS)),
-        ):
-            metrics = _metrics(results, action_set)
-            lines.append(
-                f"| [simulated] {label}: {action_label} | {metrics['precision']:.3f} | "
-                f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
-                f"{metrics['alert_count']} |"
-            )
-
-    lines.extend(["", "## [simulated] Lead time by stops remaining", ""])
-    for key, title in (
-        ("model_configured", "Model at configured threshold"),
-        ("model_validation_selected", "Model at validation-selected threshold"),
-        ("current_delay", "Naive current-delay baseline"),
-    ):
-        lines.extend(_lead_by_remaining_lines(test_results[key], title))
-        lines.append("")
-
-    for incident, title in ((True, "Runs with incident"), (False, "Runs without incident")):
-        lines.extend(
-            [
-                f"## [simulated] {title}",
-                "",
-                "| Predictor | Precision | Recall | Alerts per parent-week | "
-                "Median lead (min) | >=5 min early share | Alert count |",
-                "|---|---:|---:|---:|---:|---:|---:|",
-            ]
+    for title, outcomes, actions in test_policies:
+        metrics = _metrics(outcomes, actions)
+        lead = float(metrics["median_lead_min"])
+        lead_text = f"{lead:.2f}" if np.isfinite(lead) else "n/a"
+        before_recall, after_recall = _incident_recall_splits(outcomes, actions)
+        lines.append(
+            f"| [simulated] {title} | {metrics['precision']:.3f} | "
+            f"{metrics['recall']:.3f} | {metrics['alerts_per_parent_week']:.2f} | "
+            f"{lead_text} | {before_recall:.3f} | {after_recall:.3f} |"
         )
-        for key, policy_title in (
-            ("model_configured", f"Model configured {cfg.stage3.p_late_alert:.2f}"),
-            ("model_validation_selected", f"Model validation-selected {selected_threshold:.2f}"),
-            ("schedule_median", "Schedule + train-median delay"),
-            ("current_delay", "Current-delay baseline"),
-        ):
-            subset = [
-                row for row in test_results[key] if row["incident"] is incident
-            ]
-            lines.extend(_policy_lines(policy_title, subset))
-        for key, policy_title in (
-            ("model_configured", "Model configured threshold"),
-            ("model_validation_selected", "Model validation-selected threshold"),
-        ):
-            subset = [
-                row for row in test_results[key] if row["incident"] is incident
-            ]
-            lines.extend(_calibration_lines(f"{title}, {policy_title}", subset))
-
     lines.extend(
         [
-            "## [simulated] TEST p_late calibration (configured model threshold)",
+            "",
+            "Incident recalls split individual prediction points by prediction_time "
+            "relative to that run's earliest incident start_ts; incident labels are "
+            "evaluation-only and never model or Stage 3 inputs.",
+            "",
+            "## [simulated] TEST p_late calibration (validation-selected pair)",
             "",
             "| Predicted p_late bucket | Cases | Observed late rate |",
             "|---|---:|---:|",
@@ -720,7 +758,7 @@ def run(
         f"| [simulated] {bucket} | {count} | "
         f"{rate:.3f} |" if np.isfinite(rate) else
         f"| [simulated] {bucket} | {count} | n/a |"
-        for bucket, count, rate in _late_buckets(model_configured)
+        for bucket, count, rate in _late_buckets(model_validation_selected)
     )
     lines.extend(
         [
@@ -730,9 +768,14 @@ def run(
             "The simulator supplies no child boarding events, so the evaluator uses "
             "`waiting` for pickup and `on_bus` for drop-off; child-status-dependent "
             "branches are covered by decision tests.",
-            "The schedule naive reference is scheduled arrival plus the training-only "
-            "median actual-minus-scheduled delay. Incident labels are evaluation-only "
-            "from incidents.parquet and never passed as Stage 3 input.",
+            f"Validation contains only {len(validation_dates)} chronological days, so "
+            "selected thresholds are noisy.",
+            f"Incident-run Stage 2 P10-P90 coverage is **{incident_range_coverage:.3f}** "
+            f"versus the {cfg.stage2.conformal_coverage:.2f} target; this is below target.",
+            "An incident before its start is not yet reflected in available features; "
+            "the model cannot predict an unobserved incident from those inputs.",
+            "Incident labels and start_ts are evaluation-only and never passed as "
+            "Stage 3 inputs.",
             "",
         ]
     )
@@ -745,8 +788,8 @@ def run(
     return {
         **test_results,
         "validation_threshold_sweep": validation_sweep,
-        "selected_threshold": selected_threshold,
-        "validation": validation_results,
+        "selected_pair": selected_pair,
+        "selected_by_rule": selected_by_rule,
     }
 
 
@@ -757,8 +800,13 @@ def main() -> None:
     parser.add_argument("--routes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report", type=Path, default=Path("eval/stage3_report.md"))
+    parser.add_argument(
+        "--validation-only",
+        action="store_true",
+        help="Select and print thresholds from validation without evaluating TEST",
+    )
     args = parser.parse_args()
-    run(args.config, args.routes, args.seed, args.report)
+    run(args.config, args.routes, args.seed, args.report, args.validation_only)
 
 
 if __name__ == "__main__":

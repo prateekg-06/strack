@@ -173,3 +173,61 @@ def test_action_updates_p_late_and_next_update_and_preserves_child_status() -> N
         minutes=CFG.stage3.next_update_default_min
     )
     assert record.child_status == "on_bus"
+
+
+@pytest.mark.parametrize(
+    ("delay_s", "expected"),
+    [(300, "none"), (301, "delay_alert")],
+)
+def test_visible_delay_uses_strict_window_end_boundary(
+    delay_s: int, expected: str
+) -> None:
+    record = _record(delay_s=delay_s)
+    record.eta_p10 = record.scheduled_arrival
+    record.eta_p50 = record.scheduled_arrival
+    record.eta_p90 = record.scheduled_arrival
+
+    result = decide(record, AlertHistory(), CFG)
+
+    assert result.p_late == 0.0
+    assert result.action == expected
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"data_state": "stale"}, "none"),
+        ({"data_state": "suspect"}, "status_unknown"),
+        ({"mode": "morning_pickup", "child_status": "boarded"}, "none"),
+        (
+            {
+                "mode": "morning_pickup",
+                "child_status": "boarded",
+                "window_offset_min": 5,
+            },
+            "heads_up",
+        ),
+    ],
+)
+def test_visible_delay_respects_freshness_and_boarded_suppression(
+    changes: dict[str, object], expected: str
+) -> None:
+    record = _record(delay_s=301, **changes)
+    if expected == "none":
+        record.eta_p10 = record.scheduled_arrival
+        record.eta_p50 = record.scheduled_arrival
+        record.eta_p90 = record.scheduled_arrival
+
+    assert decide(record, AlertHistory(), CFG).action == expected
+
+
+def test_visible_delay_respects_cooldown_and_can_be_disabled_for_comparison() -> None:
+    record = _record(delay_s=301)
+    record.eta_p10 = record.scheduled_arrival
+    record.eta_p50 = record.scheduled_arrival
+    record.eta_p90 = record.scheduled_arrival
+    history = AlertHistory()
+    history.record_alert("bus", "stop", "delay_alert", NOW - timedelta(seconds=1))
+
+    assert decide(record, history, CFG).action == "none"
+    assert decide(record, AlertHistory(), CFG, visible_delay_rule=False).action == "none"

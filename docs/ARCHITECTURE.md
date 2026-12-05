@@ -26,7 +26,7 @@ flowchart TD
 |---|---|---|---|---|
 | 1 Trust | GPS pings, route, stops | Rules: stale, jump, off-route, long stop, no pings | Location + state: Fresh / Stale / Suspect / Offline | Offline means unknown, never late |
 | 2 Predict | Fresh/Stale/Suspect/Offline state, last Fresh ping, scheduled arrival, current delay, weather, speed, stops left, segment history | Baseline vs LightGBM quantile (p10/p50/p90) | ETA range per stop | Fresh: model or baseline. Stale: widened baseline. Suspect/Offline: no ETA |
-| 3 Decide | ETA range, pickup window, child status, mode, alert history | Piecewise-linear CDF to calculate p_late; fixed thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Escalation by fixed rules only. No pickup alert if child already boarded |
+| 3 Decide | ETA range, pickup window, child status, mode, alert history | Piecewise-linear CDF to calculate p_late; visible-delay rule; fixed thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Fresh current-delay baseline beyond window alerts directly. No pickup delay alert if child already boarded |
 | 4 Explain | Stage 1 signals, route, weather/traffic, ExternalContext human note | Rules suggest a cause; first alert says "cause being checked", then upgrades | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
 | 5 Communicate | StatusRecord, ParentContext (child_id, stop_id, language) | Templates for alerts; LLM only for Q&A and Hindi/English wording | Message | Verifier checks every time/number. Mismatch means template |
 
@@ -70,6 +70,7 @@ flowchart TD
 ## Mode logic (Stage 3)
 - **Morning pickup:** parent waits at the stop. Alert on delay beyond the pickup window. Suppress if child status is `boarded`.
 - **Afternoon drop-off:** parent times their arrival. Alert when ETA to the drop stop shifts materially. Include child status `on_bus` / `dropped`.
+- For Fresh data, emit a delay alert when `scheduled_arrival + current_delay_s` is later than `window_end`, regardless of `p_late`; cooldown and boarded suppression still apply.
 
 ## Escalation rules (fixed, not learned)
 Escalate to dispatcher when any holds: Offline silence longer than `escalate_offline_s`; delay beyond `escalate_delay_min`; reason class is `safety` or `breakdown_suspected`; child expected `on_bus` but status unknown at the final stop.
