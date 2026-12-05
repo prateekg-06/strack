@@ -65,6 +65,8 @@ def _reason_label(record: StatusRecord, language: str) -> str | None:
     code = record.reason_code
     if code not in _REASONS:
         return None
+    if code == "breakdown_suspected" and record.reason_source != "confirmed":
+        return None
     if record.reason_source != "confirmed" and code not in record.signals:
         return None
     return _REASONS[code][0 if language == "en" else 1]
@@ -77,7 +79,11 @@ def _reason_sentence(record: StatusRecord, language: str) -> str:
             return "We're checking the cause."
         return "हम इसकी जांच कर रहे हैं।"
     if language == "en":
+        if record.reason_source == "auto":
+            return f"Likely cause: {label}."
         return f"Cause: {label}."
+    if record.reason_source == "auto":
+        return f"संभावित कारण: {label}।"
     return f"कारण: {label}।"
 
 
@@ -146,6 +152,7 @@ def _message_for(
             message = "We lost the bus signal, checking now."
         else:
             message = "बस का सिग्नल नहीं मिल रहा है, अभी जांच कर रहे हैं।"
+        message += f" {_reason_sentence(record, language)}"
         return message + _next_update(record, language) + _stale_note(record, language)
 
     if template_name == "on_time":
@@ -174,12 +181,14 @@ def _message_for(
             message = "The bus status is being checked."
             if record.data_state == "offline":
                 message = "We lost the bus signal, checking now."
+            message += f" {_reason_sentence(record, language)}"
             if template_name == "escalate":
                 message += " The transport office has been alerted."
         else:
             message = "बस की स्थिति की जांच की जा रही है।"
             if record.data_state == "offline":
                 message = "बस का सिग्नल नहीं मिल रहा है, अभी जांच कर रहे हैं।"
+            message += f" {_reason_sentence(record, language)}"
             if template_name == "escalate":
                 message += " परिवहन कार्यालय को सूचित कर दिया गया है।"
         return (

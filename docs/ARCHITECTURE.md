@@ -27,7 +27,7 @@ flowchart TD
 | 1 Trust | GPS pings, route, stops | Rules: stale, jump, off-route, long stop, no pings | Location + state: Fresh / Stale / Suspect / Offline | Offline means unknown, never late |
 | 2 Predict | Fresh/Stale/Suspect/Offline state, last Fresh ping, scheduled arrival, current delay, weather, speed, stops left, segment history | Baseline vs LightGBM quantile (p10/p50/p90) | ETA range per stop | Fresh: model or baseline. Stale: widened baseline. Suspect/Offline: no ETA |
 | 3 Decide | ETA range, pickup window, child status, mode, alert history | Piecewise-linear CDF to calculate p_late; visible-delay rule; fixed thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Fresh current-delay baseline beyond window alerts directly. No pickup delay alert if child already boarded |
-| 4 Explain | Stage 1 signals, route, weather/traffic, ExternalContext human note | Rules suggest a cause; first alert says "cause being checked", then upgrades | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
+| 4 Explain | Stage 1 signals, observed speed, TRAIN segment median, weather/traffic, human note | Rules suggest a cause; unsupported or safety-suspected causes stay "checking" until confirmed | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
 | 5 Communicate | StatusRecord, ParentContext (child_id, stop_id, language) | English/Hindi templates for alerts; LLM only for Q&A and wording | Message | Verifier checks every time/number. Mismatch means template |
 
 ## What each stage fixes that the previous cannot
@@ -92,6 +92,11 @@ Escalate to dispatcher when any holds: Offline silence longer than `escalate_off
 ## External context
 - `AlertHistory` is an in-memory class keyed by `(bus_id, stop_id)`, storing action and timestamp; it is passed to Stage 3.
 - `ExternalContext` supplies weather and human-confirmation inputs to Stage 4.
+- Its observed segment speed is compared strictly with the TRAIN-day median for that
+  segment. For simulation, weather code `0` is treated as no weather flag; nonzero codes
+  count as a weather flag because the simulator provides no separate traffic-flag series.
+- Stage 4 priority is confirmed human note, offline speed drop (safety), `long_stop`,
+  `off_route`, low speed with weather/traffic context, then `unknown`.
 - `ParentContext` contains only `child_id`, `stop_id`, and language and is passed to Stage 5.
 - Weather for simulation is read from the simulator's per-day table; real weather will use a real source later.
 - Traffic is derived from observed segment speed versus the historical segment median speed, not simulator internals.

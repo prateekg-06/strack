@@ -123,7 +123,9 @@ def test_status_unknown_never_contains_late() -> None:
         CONTEXT_EN,
     )
 
-    assert message == "We lost the bus signal, checking now. Next update at 1:45 PM."
+    assert message == (
+        "We lost the bus signal, checking now. Cause: traffic. Next update at 1:45 PM."
+    )
     assert "late" not in message.lower()
 
 
@@ -246,3 +248,20 @@ def test_qa_uses_plain_template_when_verification_fails() -> None:
     assert answer("When will it arrive?", record, TamperedClient(), CONTEXT_EN) == (
         render_template(record, CONTEXT_EN)
     )
+
+
+def test_auto_reason_is_marked_likely_and_breakdown_stays_unconfirmed() -> None:
+    traffic = _record(reason_code="traffic", reason_source="auto", signals=["traffic"])
+    breakdown = _record(
+        action="escalate",
+        reason_code="breakdown_suspected",
+        reason_source="auto",
+        signals=["offline"],
+        data_state="offline",
+        current_delay_s=None,
+    )
+
+    assert "Likely cause: traffic." in render_template(traffic, CONTEXT_EN)
+    breakdown_message = render_template(breakdown, CONTEXT_EN)
+    assert "We're checking the cause." in breakdown_message
+    assert "breakdown" not in breakdown_message.lower()

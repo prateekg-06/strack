@@ -45,6 +45,9 @@ class ExternalContext:
     weather_code: int | None
     traffic_flag: bool
     human_note: str | None
+    observed_segment_speed_kmh: float | None
+    train_median_segment_speed_kmh: float | None
+    recent_speeds_kmh: tuple[float, ...]  # ordered oldest to newest
 
 @dataclass
 class ParentContext:
