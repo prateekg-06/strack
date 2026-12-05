@@ -51,10 +51,13 @@ flowchart TD
 - Display times in Asia/Kolkata. Delay minutes come from the Stage 2 p50 relative to
   `scheduled_arrival`, or from `current_delay_s` when p50 is unavailable; stale age comes
   from `offline_s` (or `ts - last_ping_ts`).
+- Stale delay and escalation templates describe the estimate as being from the last update
+  and include its age; they never present that delay as current.
 - Only confirmed reasons or reasons directly present in rule-generated `signals` are named;
-  otherwise templates say "cause being checked".
+  otherwise templates say "We're checking the cause" (or the Hindi equivalent).
 - Offline and Suspect messages describe status uncertainty, never lateness. An Offline
-  escalation may say the transport office was alerted, but must not claim the bus is late.
+  escalation may say the transport office was alerted, but must not claim the bus is late,
+  delayed, or on time.
 - Any generated message with a time or number that does not match the record falls back to
   the localized plain template.
 

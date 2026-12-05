@@ -60,14 +60,25 @@ def _stale_minutes(record: StatusRecord) -> int:
     return max(0, round(age_s / 60))
 
 
-def _reason(record: StatusRecord, language: str) -> str:
-    """Return only a confirmed or directly signal-derived reason."""
+def _reason_label(record: StatusRecord, language: str) -> str | None:
+    """Return only a confirmed or directly signal-derived reason label."""
     code = record.reason_code
     if code not in _REASONS:
-        return "cause being checked" if language == "en" else "कारण की जांच की जा रही है"
+        return None
     if record.reason_source != "confirmed" and code not in record.signals:
-        return "cause being checked" if language == "en" else "कारण की जांच की जा रही है"
+        return None
     return _REASONS[code][0 if language == "en" else 1]
+
+
+def _reason_sentence(record: StatusRecord, language: str) -> str:
+    label = _reason_label(record, language)
+    if label is None:
+        if language == "en":
+            return "We're checking the cause."
+        return "हम इसकी जांच कर रहे हैं।"
+    if language == "en":
+        return f"Cause: {label}."
+    return f"कारण: {label}।"
 
 
 def _next_update(record: StatusRecord, language: str, *, required: bool = False) -> str:
@@ -89,6 +100,23 @@ def _stale_note(record: StatusRecord, language: str) -> str:
     if language == "en":
         return f" Last updated {minutes} min ago."
     return f" आखिरी अपडेट {minutes} मिनट पहले था।"
+
+
+def _delay_statement(record: StatusRecord, minutes_late: int, language: str) -> str:
+    if record.data_state == "stale":
+        minutes_old = _stale_minutes(record)
+        if language == "en":
+            return (
+                f"The bus was about {minutes_late} minutes late as of the last update, "
+                f"{minutes_old} min ago."
+            )
+        return (
+            f"आखिरी अपडेट ({minutes_old} मिनट पहले) के अनुसार बस "
+            f"लगभग {minutes_late} मिनट देर से थी।"
+        )
+    if language == "en":
+        return f"The bus is running about {minutes_late} minutes late."
+    return f"बस लगभग {minutes_late} मिनट देर से चल रही है।"
 
 
 def _child_status_note(record: StatusRecord, language: str) -> str:
@@ -131,9 +159,9 @@ def _message_for(
 
     if template_name == "heads_up":
         if language == "en":
-            message = "The bus may be delayed. Cause being checked."
+            message = "The bus may be delayed. We're checking the cause."
         else:
-            message = "बस में देरी हो सकती है। कारण की जांच की जा रही है।"
+            message = "बस में देरी हो सकती है। हम इसकी जांच कर रहे हैं।"
         return (
             message
             + _next_update(record, language)
@@ -146,27 +174,30 @@ def _message_for(
             message = "The bus status is being checked."
             if record.data_state == "offline":
                 message = "We lost the bus signal, checking now."
-            message += " The transport office has been alerted."
+            if template_name == "escalate":
+                message += " The transport office has been alerted."
         else:
             message = "बस की स्थिति की जांच की जा रही है।"
             if record.data_state == "offline":
                 message = "बस का सिग्नल नहीं मिल रहा है, अभी जांच कर रहे हैं।"
-            message += " परिवहन कार्यालय को सूचित कर दिया गया है।"
+            if template_name == "escalate":
+                message += " परिवहन कार्यालय को सूचित कर दिया गया है।"
         return (
             message
             + _next_update(record, language, required=True)
-            + _stale_note(record, language)
         )
 
     minutes_late = _minutes_late(record)
     if minutes_late is None or minutes_late == 0:
         if template_name == "escalate":
-            reason = _reason(record, language)
             if language == "en":
-                message = f"The bus status is being checked. Cause: {reason}."
+                message = f"The bus status is being checked. {_reason_sentence(record, language)}"
                 message += " The transport office has been alerted."
             else:
-                message = f"बस की स्थिति की जांच की जा रही है। कारण: {reason}।"
+                message = (
+                    f"बस की स्थिति की जांच की जा रही है। "
+                    f"{_reason_sentence(record, language)}"
+                )
                 message += " परिवहन कार्यालय को सूचित कर दिया गया है।"
             return (
                 message
@@ -177,27 +208,25 @@ def _message_for(
             raise ValueError("delay alert template requires an ETA or current delay")
         raise ValueError("delay alert template requires a positive displayed delay")
 
-    reason = _reason(record, language)
+    delay_statement = _delay_statement(record, minutes_late, language)
+    reason_sentence = _reason_sentence(record, language)
     if template_name == "escalate":
         if language == "en":
             message = (
-                f"The bus is running about {minutes_late} minutes late. "
-                f"Cause: {reason}. The transport office has been alerted."
+                f"{delay_statement} {reason_sentence} "
+                "The transport office has been alerted."
             )
         else:
             message = (
-                f"बस लगभग {minutes_late} मिनट देर से चल रही है। "
-                f"कारण: {reason}। परिवहन कार्यालय को सूचित कर दिया गया है।"
+                f"{delay_statement} {reason_sentence} "
+                "परिवहन कार्यालय को सूचित कर दिया गया है।"
             )
     else:
-        if language == "en":
-            message = f"The bus is running about {minutes_late} minutes late. Cause: {reason}."
-        else:
-            message = f"बस लगभग {minutes_late} मिनट देर से चल रही है। कारण: {reason}।"
+        message = f"{delay_statement} {reason_sentence}"
     return (
         message
         + _next_update(record, language, required=True)
-        + _stale_note(record, language)
+        + (_stale_note(record, language) if record.data_state != "stale" else "")
         + _child_status_note(record, language)
     )
 
@@ -212,9 +241,6 @@ def render_template(
         selected = _ACTION_TEMPLATES[record.action]
     else:
         selected = template_name
-    if record.data_state in {"offline", "suspect"} and selected not in {
-        "status_unknown",
-        "escalate",
-    }:
+    if record.data_state in {"offline", "suspect"} and selected in {"on_time", "heads_up"}:
         selected = "status_unknown"
     return _message_for(record, parent_context.language, selected)

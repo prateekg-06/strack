@@ -77,8 +77,9 @@ def test_missing_or_untrusted_reason_says_cause_is_being_checked() -> None:
     missing = _record(reason_code=None, reason_source="none")
     untrusted = _record(reason_code="traffic", reason_source="auto")
 
-    assert "cause being checked" in render_template(missing, CONTEXT_EN)
-    assert "cause being checked" in render_template(untrusted, CONTEXT_EN)
+    assert "We're checking the cause." in render_template(missing, CONTEXT_EN)
+    assert "We're checking the cause." in render_template(untrusted, CONTEXT_EN)
+    assert "हम इसकी जांच कर रहे हैं।" in render_template(missing, CONTEXT_HI)
 
 
 @pytest.mark.parametrize(
@@ -132,6 +133,99 @@ def test_stale_template_reports_last_update_age() -> None:
 
     assert "Last updated 8 min ago" in message
     assert verify(message, record)
+
+
+@pytest.mark.parametrize(
+    ("action", "language", "expected"),
+    [
+        (
+            "delay_alert",
+            "en",
+            "The bus was about 17 minutes late as of the last update, 8 min ago.",
+        ),
+        (
+            "escalate",
+            "en",
+            "The bus was about 17 minutes late as of the last update, 8 min ago.",
+        ),
+        (
+            "delay_alert",
+            "hi",
+            "आखिरी अपडेट (8 मिनट पहले) के अनुसार बस लगभग 17 मिनट देर से थी।",
+        ),
+        (
+            "escalate",
+            "hi",
+            "आखिरी अपडेट (8 मिनट पहले) के अनुसार बस लगभग 17 मिनट देर से थी।",
+        ),
+    ],
+)
+def test_stale_delay_and_escalation_are_hedged(
+    action: str, language: str, expected: str
+) -> None:
+    record = _record(action=action, data_state="stale", offline_s=8 * 60)
+    context = CONTEXT_EN if language == "en" else CONTEXT_HI
+
+    message = render_template(record, context)
+
+    assert expected in message
+    assert verify(message, record)
+
+
+@pytest.mark.parametrize(
+    ("data_state", "action", "language"),
+    [
+        (state, action, language)
+        for state in ("offline", "suspect")
+        for action in ("delay_alert", "escalate")
+        for language in ("en", "hi")
+    ],
+)
+def test_offline_and_suspect_alert_templates_do_not_claim_delay(
+    data_state: str, action: str, language: str
+) -> None:
+    record = _record(action=action, data_state=data_state)
+    context = CONTEXT_EN if language == "en" else CONTEXT_HI
+
+    message = render_template(record, context)
+    assert verify(message, record)
+
+    if language == "en":
+        assert not any(term in message.lower() for term in ("late", "delayed", "on time"))
+        if action == "escalate":
+            assert "transport office has been alerted" in message
+    else:
+        assert not any(term in message for term in ("देरी", "देर से", "समय पर"))
+        if action == "escalate":
+            assert "परिवहन कार्यालय को सूचित कर दिया गया है" in message
+
+
+def test_verifier_rejects_number_used_for_a_different_field() -> None:
+    record = _record(data_state="stale", current_delay_s=17 * 60, offline_s=17 * 60)
+    record.eta_p50 = record.scheduled_arrival + timedelta(minutes=8)
+    incorrect = (
+        "The bus was about 17 minutes late as of the last update, "
+        "8 min ago. Cause: traffic. Next update at 1:45 PM."
+    )
+
+    assert not verify(incorrect, record)
+
+
+def test_verifier_rejects_time_from_wrong_record_field() -> None:
+    record = _record()
+    incorrect = "The bus is running about 17 minutes late. Next update at 1:35 PM."
+
+    assert not verify(incorrect, record)
+
+
+def test_verifier_rejects_cause_not_in_reason_or_signals() -> None:
+    record = _record(reason_code=None, reason_source="none")
+    incorrect = (
+        "The bus is running about 17 minutes late. Cause: snow. "
+        "Next update at 1:45 PM."
+    )
+
+    assert not verify(incorrect, record)
 
 
 def test_afternoon_dropoff_includes_child_status() -> None:
