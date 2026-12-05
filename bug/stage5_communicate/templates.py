@@ -61,13 +61,9 @@ def _stale_minutes(record: StatusRecord) -> int:
 
 
 def _reason_label(record: StatusRecord, language: str) -> str | None:
-    """Return only a confirmed or directly signal-derived reason label."""
+    """Return a parent-facing label only for a confirmed reason."""
     code = record.reason_code
-    if code not in _REASONS:
-        return None
-    if code == "breakdown_suspected" and record.reason_source != "confirmed":
-        return None
-    if record.reason_source != "confirmed" and code not in record.signals:
+    if record.reason_source != "confirmed" or code not in _REASONS:
         return None
     return _REASONS[code][0 if language == "en" else 1]
 
@@ -79,11 +75,7 @@ def _reason_sentence(record: StatusRecord, language: str) -> str:
             return "We're checking the cause."
         return "हम इसकी जांच कर रहे हैं।"
     if language == "en":
-        if record.reason_source == "auto":
-            return f"Likely cause: {label}."
         return f"Cause: {label}."
-    if record.reason_source == "auto":
-        return f"संभावित कारण: {label}।"
     return f"कारण: {label}।"
 
 

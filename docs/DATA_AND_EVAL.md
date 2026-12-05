@@ -81,7 +81,7 @@ class ParentContext:
 | 1 | Precision/recall on injected faults not used to tune rules | recall >= 0.9 on stale/offline |
 | 2 | MAE minutes vs baseline; p10-p90 coverage | beat baseline; coverage 0.75 to 0.85 |
 | 3 | Alert precision, recall vs real/logged late arrivals; alerts per parent per week | precision >= 0.7; <= 3 alerts per parent per week |
-| 4 | Accuracy vs labeled reasons; time to confirmation | report only |
+| 4 | Incident-only precision/recall per cause; false named causes on no-incident points | report only |
 | 5 | Number/time mismatches between message and record | 0 |
 
 ## Reporting rules

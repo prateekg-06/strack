@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from bug.schema import ParentContext, StatusRecord
+from bug.schema import Action, DataState, ParentContext, ReasonSource, StatusRecord
 from bug.stage5_communicate.qa import answer
 from bug.stage5_communicate.templates import render_template
 from bug.stage5_communicate.verifier import verify
@@ -17,10 +17,10 @@ CONTEXT_HI = ParentContext(child_id="child-1", stop_id="stop-1", language="hi")
 
 def _record(
     *,
-    action: str = "delay_alert",
-    data_state: str = "fresh",
+    action: Action = "delay_alert",
+    data_state: DataState = "fresh",
     reason_code: str | None = "traffic",
-    reason_source: str = "confirmed",
+    reason_source: ReasonSource = "confirmed",
     signals: list[str] | None = None,
     current_delay_s: int | None = 900,
     offline_s: int | None = 0,
@@ -46,10 +46,10 @@ def _record(
         window_end=schedule + timedelta(minutes=10),
         p_late=0.7,
         child_status="waiting",
-        action=action,  # type: ignore[arg-type]
+        action=action,
         next_update_ts=NEXT_UPDATE,
         reason_code=reason_code,
-        reason_source=reason_source,  # type: ignore[arg-type]
+        reason_source=reason_source,
         message=None,
     )
 
@@ -92,7 +92,7 @@ def test_missing_or_untrusted_reason_says_cause_is_being_checked() -> None:
         ("none", "पहुंचने की उम्मीद"),
     ],
 )
-def test_hindi_templates_render_for_each_action(action: str, expected: str) -> None:
+def test_hindi_templates_render_for_each_action(action: Action, expected: str) -> None:
     record = _record(action=action)
 
     assert expected in render_template(record, CONTEXT_HI)
@@ -163,7 +163,7 @@ def test_stale_template_reports_last_update_age() -> None:
     ],
 )
 def test_stale_delay_and_escalation_are_hedged(
-    action: str, language: str, expected: str
+    action: Action, language: str, expected: str
 ) -> None:
     record = _record(action=action, data_state="stale", offline_s=8 * 60)
     context = CONTEXT_EN if language == "en" else CONTEXT_HI
@@ -184,7 +184,7 @@ def test_stale_delay_and_escalation_are_hedged(
     ],
 )
 def test_offline_and_suspect_alert_templates_do_not_claim_delay(
-    data_state: str, action: str, language: str
+    data_state: DataState, action: Action, language: str
 ) -> None:
     record = _record(action=action, data_state=data_state)
     context = CONTEXT_EN if language == "en" else CONTEXT_HI
@@ -250,8 +250,32 @@ def test_qa_uses_plain_template_when_verification_fails() -> None:
     )
 
 
-def test_auto_reason_is_marked_likely_and_breakdown_stays_unconfirmed() -> None:
+@pytest.mark.parametrize(
+    ("language", "context", "label"),
+    [
+        ("en", CONTEXT_EN, "traffic"),
+        ("hi", CONTEXT_HI, "यातायात"),
+    ],
+)
+def test_auto_reason_is_never_named_but_confirmed_reason_is_named(
+    language: str, context: ParentContext, label: str
+) -> None:
     traffic = _record(reason_code="traffic", reason_source="auto", signals=["traffic"])
+    confirmed_traffic = _record(reason_code="traffic", reason_source="confirmed")
+
+    auto_message = render_template(traffic, context)
+    confirmed_message = render_template(confirmed_traffic, context)
+
+    assert "checking the cause" in auto_message.lower() if language == "en" else (
+        "जांच कर रहे हैं" in auto_message
+    )
+    assert label not in auto_message
+    assert verify(auto_message, traffic)
+    assert label in confirmed_message
+    assert verify(confirmed_message, confirmed_traffic)
+
+
+def test_auto_escalation_names_no_cause_but_still_alerts_transport_office() -> None:
     breakdown = _record(
         action="escalate",
         reason_code="breakdown_suspected",
@@ -261,7 +285,8 @@ def test_auto_reason_is_marked_likely_and_breakdown_stays_unconfirmed() -> None:
         current_delay_s=None,
     )
 
-    assert "Likely cause: traffic." in render_template(traffic, CONTEXT_EN)
     breakdown_message = render_template(breakdown, CONTEXT_EN)
     assert "We're checking the cause." in breakdown_message
     assert "breakdown" not in breakdown_message.lower()
+    assert "The transport office has been alerted." in breakdown_message
+    assert verify(breakdown_message, breakdown)

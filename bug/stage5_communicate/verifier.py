@@ -114,9 +114,9 @@ def _verify_numbers(message: str, record: StatusRecord) -> bool:
 
 
 def _allowed_cause_labels(record: StatusRecord) -> set[str]:
-    codes = set(record.signals)
-    if record.reason_source == "confirmed" and record.reason_code is not None:
-        codes.add(record.reason_code)
+    if record.reason_source != "confirmed" or record.reason_code is None:
+        return set()
+    codes = {record.reason_code}
     return {
         label.casefold()
         for code, labels in _REASONS.items()

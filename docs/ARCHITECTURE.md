@@ -28,7 +28,7 @@ flowchart TD
 | 2 Predict | Fresh/Stale/Suspect/Offline state, last Fresh ping, scheduled arrival, current delay, weather, speed, stops left, segment history | Baseline vs LightGBM quantile (p10/p50/p90) | ETA range per stop | Fresh: model or baseline. Stale: widened baseline. Suspect/Offline: no ETA |
 | 3 Decide | ETA range, pickup window, child status, mode, alert history | Piecewise-linear CDF to calculate p_late; visible-delay rule; fixed thresholds + cooldown | none / heads_up / delay_alert / status_unknown / escalate + next update time | Fresh current-delay baseline beyond window alerts directly. No pickup delay alert if child already boarded |
 | 4 Explain | Stage 1 signals, observed speed, TRAIN segment median, weather/traffic, human note | Rules suggest a cause; unsupported or safety-suspected causes stay "checking" until confirmed | Reason + source (auto / confirmed) | Never require input from a moving driver. Safety causes go to a person |
-| 5 Communicate | StatusRecord, ParentContext (child_id, stop_id, language) | English/Hindi templates for alerts; LLM only for Q&A and wording | Message | Verifier checks every time/number. Mismatch means template |
+| 5 Communicate | StatusRecord, ParentContext (child_id, stop_id, language) | English/Hindi templates for alerts; LLM only for Q&A and wording | Message | Verifier checks times, numbers, and confirmed causes. Mismatch means template |
 
 ## What each stage fixes that the previous cannot
 - Trust: raw GPS cannot be believed.
@@ -53,13 +53,16 @@ flowchart TD
   from `offline_s` (or `ts - last_ping_ts`).
 - Stale delay and escalation templates describe the estimate as being from the last update
   and include its age; they never present that delay as current.
-- Only confirmed reasons or reasons directly present in rule-generated `signals` are named;
-  otherwise templates say "We're checking the cause" (or the Hindi equivalent).
+- Parent-facing messages name a reason only when `reason_source == "confirmed"`.
+  Every rule-derived (`auto`) reason remains on the record for dispatcher/evaluation use,
+  while the parent sees "We're checking the cause" (or the Hindi equivalent).
+- An escalation still alerts the transport office for configured safety reasons, but its
+  parent-facing message names a cause only when that cause is confirmed.
 - Offline and Suspect messages describe status uncertainty, never lateness. An Offline
   escalation may say the transport office was alerted, but must not claim the bus is late,
   delayed, or on time.
-- Any generated message with a time or number that does not match the record falls back to
-  the localized plain template.
+- Any generated message with a time or number that does not match the record, or a cause
+  not confirmed on the record, falls back to the localized plain template.
 
 ## Status and time contracts
 - All `datetime` values in `StatusRecord` are timezone-aware UTC internally. Naive datetimes are rejected.

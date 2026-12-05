@@ -23,8 +23,10 @@ _REASON_ORDER = (
     "route_change",
     "traffic",
     "breakdown_suspected",
+    "safety",
     "unknown",
 )
+_CAUSE_ORDER = _REASON_ORDER[:-1]
 _INCIDENT_TARGET = {
     "long_stop": "long_stop",
     "road_closure": "traffic",
@@ -300,6 +302,7 @@ def _sample_rows(
                     "incident_type": incident_type,
                     "target_reason": target,
                     "reason": result.reason_code or "unknown",
+                    "reason_source": result.reason_source,
                     "unknown": result.reason_code == "unknown",
                     "signals": tuple(trust.signals),
                     "data_state": trust.data_state,
@@ -314,10 +317,9 @@ def _report_lines(
     train_days: set[date],
     test_days: set[date],
 ) -> list[str]:
-    correct = sum(row["reason"] == row["target_reason"] for row in samples)
-    accuracy = correct / len(samples) if samples else float("nan")
     unknown_count = sum(bool(row["unknown"]) for row in samples)
     incident_samples = [row for row in samples if row["incident_type"] != "none"]
+    no_incident_samples = [row for row in samples if row["incident_type"] == "none"]
     incident_unknown = sum(bool(row["unknown"]) for row in incident_samples)
     type_order = ("long_stop", "road_closure", "breakdown", "none")
     matrix = {
@@ -327,6 +329,38 @@ def _report_lines(
         )
         for actual in type_order
     }
+    incident_cause_metrics: dict[str, tuple[int, int, int]] = {}
+    no_incident_cause_counts: dict[str, int] = {}
+    for cause in _CAUSE_ORDER:
+        true_positives = sum(
+            row["target_reason"] == cause and row["reason"] == cause
+            for row in incident_samples
+        )
+        predicted = sum(row["reason"] == cause for row in incident_samples)
+        support = sum(row["target_reason"] == cause for row in incident_samples)
+        incident_cause_metrics[cause] = (
+            true_positives,
+            predicted,
+            support,
+        )
+        no_incident_cause_counts[cause] = sum(
+            row["reason"] == cause for row in no_incident_samples
+        )
+    named_without_confirmation = sum(
+        row["reason"] in _CAUSE_ORDER for row in no_incident_samples
+    )
+    named_with_confirmation = sum(
+        row["reason"] in _CAUSE_ORDER and row["reason_source"] == "confirmed"
+        for row in no_incident_samples
+    )
+    no_incident_count = len(no_incident_samples)
+    traffic_false_named = no_incident_cause_counts["traffic"]
+
+    def format_rate(numerator: int, denominator: int) -> str:
+        if denominator == 0:
+            return "n/a"
+        return f"{numerator / denominator:.1%}"
+
     lines = [
         "# Stage 4 Explanation Evaluation",
         "",
@@ -346,11 +380,8 @@ def _report_lines(
         "passes `traffic_flag=False`. It treats nonzero `weather_code` as a weather flag "
         "and code 0 as clear.",
         "",
-        "## [simulated] TEST summary",
+        "## [simulated] TEST incident-only cause metrics",
         "",
-        f"[simulated] Accuracy against the stated label mapping: {correct}/{len(samples)} "
-        f"({accuracy:.3f})." if samples else
-        "[simulated] Accuracy: n/a (no TEST samples).",
         f"[simulated] `unknown` output: {unknown_count}/{len(samples)} "
         f"({unknown_count / len(samples):.3f})." if samples else
         "[simulated] `unknown` output: n/a (no TEST samples).",
@@ -359,22 +390,57 @@ def _report_lines(
         f"({incident_unknown / len(incident_samples):.3f})." if incident_samples else
         "[simulated] `unknown` among active-incident samples: n/a (no active incidents).",
         "",
-        "| [simulated] Actual label | Samples | Target | Matches | Accuracy | Unknown |",
-        "|---|---:|---|---:|---:|---:|",
+        "[simulated] Precision and recall below use incident-labeled TEST points only. "
+        "Predictions on no-incident points are excluded from these cause metrics.",
+        "",
+        (
+            "| [simulated] Cause | Incident TP | Incident predictions | Incident "
+            "support | Precision | Recall |"
+        ),
+        "|---|---:|---:|---:|---:|---:|",
     ]
-    for actual in type_order:
-        rows = [row for row in samples if row["incident_type"] == actual]
-        if not rows:
-            continue
-        target = _INCIDENT_TARGET.get(actual, "unknown")
-        matches = sum(row["reason"] == target for row in rows)
-        unknown = sum(bool(row["unknown"]) for row in rows)
+    for cause, (true_positives, predicted, support) in incident_cause_metrics.items():
+        precision = (
+            format_rate(true_positives, predicted) if predicted else "n/a"
+        )
+        recall = format_rate(true_positives, support) if support else "n/a"
         lines.append(
-            f"| [simulated] {actual} | {len(rows)} | {target} | {matches} | "
-            f"{matches / len(rows):.3f} | {unknown} |"
+            f"| [simulated] {cause} | {true_positives} | {predicted} | {support} | "
+            f"{precision} | {recall} |"
         )
     lines.extend(
         [
+            "",
+            "## [simulated] TEST false named causes on no-incident points",
+            "",
+            "[simulated] Each rate is the count of that auto/confirmed reason among "
+            "no-incident points divided by all no-incident points.",
+            "",
+            (
+                "| [simulated] Cause | No-incident named outputs | No-incident points | "
+                "False-named-cause rate |"
+            ),
+            "|---|---:|---:|---:|",
+        ]
+    )
+    for cause, count in no_incident_cause_counts.items():
+        lines.append(
+            f"| [simulated] {cause} | {count} | {no_incident_count} | "
+            f"{format_rate(count, no_incident_count)} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"[simulated] No-incident points where Stage 4 would name a cause without "
+            f"the parent-facing confirmation rule: {named_without_confirmation}/"
+            f"{no_incident_count} ({format_rate(named_without_confirmation, no_incident_count)}).",
+            f"[simulated] No-incident points where a cause is nameable with the "
+            f"confirmation rule (`reason_source == confirmed`): {named_with_confirmation}/"
+            f"{no_incident_count} ({format_rate(named_with_confirmation, no_incident_count)}). "
+            "This evaluation supplies no human confirmation notes.",
+            "[simulated] `unknown` on a no-incident point is the correct output; it is "
+            "not counted as an incident-cause match.",
+            "",
             "",
             "## [simulated] TEST confusion matrix",
             "",
@@ -406,9 +472,9 @@ def _report_lines(
             "as stationary waits at a stop and emits GPS pings throughout those events. "
             "Stage 1's `long_stop` signal is specifically for stationary locations away "
             "from stops, and the simulator supplies no breakdown-specific telemetry. "
-            "Therefore the observed signals and recent speeds do not reliably distinguish "
-            "these incident types; per-type accuracy is only the measured result above, "
-            "not evidence of general incident identification.",
+            "Stage 4 does not identify incident types on this simulator. The traffic "
+            f"rule fires on {format_rate(traffic_false_named, no_incident_count)} of "
+            "no-incident points, so parent-facing causes require human confirmation.",
             "Weather-code semantics are not documented beyond category values; treating "
             "nonzero codes as a weather flag is an evaluation assumption. No traffic flag "
             "is synthesized from incident labels or simulator traffic internals.",
@@ -441,16 +507,18 @@ def run(
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(report_text + "\n", encoding="utf-8")
     print(report_text)
-    accuracy = (
-        sum(row["reason"] == row["target_reason"] for row in samples) / len(samples)
-        if samples
-        else float("nan")
-    )
+    no_incident_samples = [row for row in samples if row["incident_type"] == "none"]
     return {
         "samples": len(samples),
-        "accuracy": accuracy,
         "unknown_count": sum(bool(row["unknown"]) for row in samples),
         "test_days": len(test_days),
+        "no_incident_named_without_confirmation": sum(
+            row["reason"] in _CAUSE_ORDER for row in no_incident_samples
+        ),
+        "no_incident_named_with_confirmation": sum(
+            row["reason"] in _CAUSE_ORDER and row["reason_source"] == "confirmed"
+            for row in no_incident_samples
+        ),
     }
 
 
