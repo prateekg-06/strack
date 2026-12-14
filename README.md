@@ -3,7 +3,7 @@
 BTrack tells parents what is happening when a school bus is late: whether the signal is trustworthy, when the bus will arrive, whether the delay matters, why it is happening, and how to say it clearly.
 **Bug** is the AI/decision pipeline inside BTrack. It is a five-stage pipeline that reads and writes one shared status record per bus and stop.
 
-> Status: college project. Results marked `[simulated]` come from simulated data. Do not present them as real-world performance.
+> Status: college project. Results marked `[simulated]` come from simulated data.
 
 ## Problem
 Parents get no timely, specific explanation when a bus is late. Existing GPS/RFID/camera products fail because data is unreliable, alerts are noisy or silent, explanations are missing, and systems are fragmented. See `docs/ARCHITECTURE.md`.
