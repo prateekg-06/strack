@@ -27,6 +27,7 @@ def _record(
     signals: list[str] | None = None,
 ) -> StatusRecord:
     schedule = NOW + timedelta(minutes=10)
+    window_end = schedule + timedelta(minutes=window_offset_min)
     return StatusRecord(
         bus_id="bus",
         stop_id="stop",
@@ -43,8 +44,8 @@ def _record(
         eta_p50=schedule + timedelta(minutes=10) if eta else None,
         eta_p90=schedule + timedelta(minutes=20) if eta else None,
         eta_source="model" if eta else "none",
-        window_start=schedule - timedelta(minutes=5),
-        window_end=schedule + timedelta(minutes=window_offset_min),
+        window_start=min(schedule - timedelta(minutes=5), window_end),
+        window_end=window_end,
         p_late=None,
         child_status=child_status,  # type: ignore[arg-type]
         action="none",

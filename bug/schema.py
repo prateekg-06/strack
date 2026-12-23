@@ -1,5 +1,6 @@
 """Shared data contracts for the Bug pipeline."""
 
+import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
@@ -36,12 +37,26 @@ class Ping:
     accuracy_m: float
 
     def __post_init__(self) -> None:
-        """Validate and normalize the ping timestamp."""
+        """Validate numeric ranges and normalize the ping timestamp to UTC."""
 
         utc_ts = require_utc(self.ts, "Ping.ts")
         if utc_ts is None:
             raise ValueError("Ping.ts must be timezone-aware (UTC)")
         self.ts = utc_ts
+
+        for field_name in ("lat", "lon", "speed_kmh", "heading", "accuracy_m"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value):
+                raise ValueError(f"Ping.{field_name} must be a finite number")
+
+        if not (-90.0 <= self.lat <= 90.0):
+            raise ValueError("Ping.lat must be between -90 and 90")
+        if not (-180.0 <= self.lon <= 180.0):
+            raise ValueError("Ping.lon must be between -180 and 180")
+        if self.speed_kmh < 0.0:
+            raise ValueError("Ping.speed_kmh must be non-negative")
+        if self.accuracy_m < 0.0:
+            raise ValueError("Ping.accuracy_m must be non-negative")
 
 
 @dataclass
@@ -101,6 +116,25 @@ class StatusRecord:
         if self.window_end is None:
             raise ValueError("StatusRecord.window_end must be timezone-aware (UTC)")
 
+        if self.window_start > self.window_end:
+            raise ValueError("StatusRecord.window_start must be <= window_end")
+
+        etas = (self.eta_p10, self.eta_p50, self.eta_p90)
+        if any(eta is not None for eta in etas) and not all(eta is not None for eta in etas):
+            raise ValueError("StatusRecord eta_p10, eta_p50, eta_p90 must all be set or all None")
+        if self.eta_p10 is not None and self.eta_p50 is not None and self.eta_p90 is not None:
+            if not (self.eta_p10 <= self.eta_p50 <= self.eta_p90):
+                raise ValueError("StatusRecord ETAs must satisfy eta_p10 <= eta_p50 <= eta_p90")
+
+        if self.p_late is not None:
+            if isinstance(self.p_late, bool) or not math.isfinite(self.p_late):
+                raise ValueError("StatusRecord.p_late must be a finite number")
+            if not (0.0 <= self.p_late <= 1.0):
+                raise ValueError("StatusRecord.p_late must be between 0 and 1")
+
+        if self.offline_s is not None and self.offline_s < 0:
+            raise ValueError("StatusRecord.offline_s must be non-negative")
+
 
 @dataclass
 class AlertHistory:
@@ -123,11 +157,19 @@ class AlertHistory:
         key = (bus_id, stop_id)
         self.entries.setdefault(key, []).append((action, utc_timestamp))
 
-    def get_last_alert_time(self, bus_id: str, stop_id: str) -> datetime | None:
-        """Return the latest alert timestamp for a bus-stop pair."""
+    def get_last_alert_time(
+        self,
+        bus_id: str,
+        stop_id: str,
+        action: Action | None = None,
+    ) -> datetime | None:
+        """Return the latest alert timestamp for a bus-stop pair, optionally filtered by action."""
 
         entries = self.entries.get((bus_id, stop_id), [])
-        return entries[-1][1] if entries else None
+        matching = [
+            ts for entry_action, ts in entries if action is None or entry_action == action
+        ]
+        return max(matching) if matching else None
 
 
 @dataclass

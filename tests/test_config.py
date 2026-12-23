@@ -55,6 +55,30 @@ def test_missing_key_fails_loudly(tmp_path: Path) -> None:
             lambda raw: raw["stage2"].update(conformal_coverage=1.0),
             "conformal_coverage",
         ),
+        (
+            lambda raw: raw["stage2"].update(quantiles=[0.9, 0.5, 0.1]),
+            "stage2.quantiles",
+        ),
+        (
+            lambda raw: raw["stage4"].update(traffic_speed_ratio_max=1.2),
+            "traffic_speed_ratio_max",
+        ),
+        (
+            lambda raw: raw["stage4"].update(breakdown_min_speed_drop_kmh=0.0),
+            "breakdown_min_speed_drop_kmh",
+        ),
+        (
+            lambda raw: raw["stage5"].update(languages=["en", "fr"]),
+            "stage5.languages",
+        ),
+        (
+            lambda raw: raw["evaluation"].update(train_fraction=0.7),
+            "sum to 1.0",
+        ),
+        (
+            lambda raw: raw["evaluation"].update(split_by="ping"),
+            "split_by",
+        ),
     ],
 )
 def test_bad_threshold_order(

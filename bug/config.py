@@ -1,10 +1,15 @@
 """Typed configuration loading for Bug."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import yaml
+
+from bug.schema import Language
+
+VALID_LANGUAGES = frozenset(get_args(Language))
 
 
 @dataclass
@@ -129,10 +134,38 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
         llm_enabled=_required_bool(stage5, "llm_enabled", "stage5"),
     )
 
-    if not stage3_config.p_late_heads_up < stage3_config.p_late_alert:
+    if not (0.0 <= stage3_config.p_late_heads_up < stage3_config.p_late_alert <= 1.0):
         raise ValueError(
-            "p_late_heads_up must be less than p_late_alert"
+            "p_late_heads_up must be less than p_late_alert and within [0, 1]"
         )
+    if (
+        stage1_config.stale_after_s <= 0
+        or stage1_config.offline_after_s <= 0
+        or stage1_config.long_stop_s <= 0
+        or stage1_config.max_speed_kmh <= 0
+        or stage1_config.max_jump_m <= 0
+        or stage1_config.off_route_m <= 0
+    ):
+        raise ValueError("stage1 thresholds must be positive")
+    if (
+        len(stage2_config.quantiles) != 3
+        or any(not (0.0 < q < 1.0) for q in stage2_config.quantiles)
+        or stage2_config.quantiles[0] >= stage2_config.quantiles[1]
+        or stage2_config.quantiles[1] >= stage2_config.quantiles[2]
+    ):
+        raise ValueError("stage2.quantiles must be 3 strictly ascending values in (0, 1)")
+    if stage2_config.min_history_days < 1 or stage2_config.stop_radius_m <= 0:
+        raise ValueError("stage2.min_history_days must be >= 1 and stop_radius_m > 0")
+    if not stage2_config.features or any(not feat.strip() for feat in stage2_config.features):
+        raise ValueError("stage2.features must be a non-empty list of non-empty strings")
+    if (
+        stage3_config.pickup_window_min <= 0
+        or stage3_config.cooldown_s < 0
+        or stage3_config.next_update_default_min <= 0
+        or stage3_config.escalate_offline_s <= 0
+        or stage3_config.escalate_delay_min <= 0
+    ):
+        raise ValueError("stage3 durations must be positive (cooldown_s >= 0)")
     if not (
         stage1_config.stale_after_s
         < stage1_config.offline_after_s
@@ -142,6 +175,15 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
             "stale_after_s must be less than offline_after_s, "
             "and offline_after_s must be less than escalate_offline_s"
         )
+    if not stage4_config.safety_reasons:
+        raise ValueError("stage4.safety_reasons must not be empty")
+    if not stage5_config.languages:
+        raise ValueError("stage5.languages must not be empty")
+    unsupported = sorted(set(stage5_config.languages) - VALID_LANGUAGES)
+    if unsupported:
+        raise ValueError(f"Unsupported stage5.languages: {unsupported}")
+    if "evaluation" in raw:
+        _validate_evaluation(_required_mapping(raw, "evaluation"))
 
     return BugConfig(
         stage1=stage1_config,
@@ -175,11 +217,30 @@ def _required_int(mapping: dict[str, Any], key: str, section: str) -> int:
     return value
 
 
+def _validate_evaluation(evaluation: dict[str, Any]) -> None:
+    if evaluation.get("timezone_utc") != "UTC":
+        raise ValueError("evaluation.timezone_utc must be 'UTC'")
+    if evaluation.get("split_by") != "day":
+        raise ValueError("evaluation.split_by must be 'day'")
+    fractions = (
+        _required_float(evaluation, "train_fraction", "evaluation"),
+        _required_float(evaluation, "validation_fraction", "evaluation"),
+        _required_float(evaluation, "test_fraction", "evaluation"),
+    )
+    if any(not (0.0 < frac < 1.0) for frac in fractions):
+        raise ValueError("evaluation split fractions must each be in (0, 1)")
+    if not math.isclose(sum(fractions), 1.0, abs_tol=1e-9):
+        raise ValueError("evaluation split fractions must sum to 1.0")
+
+
 def _required_float(mapping: dict[str, Any], key: str, section: str) -> float:
     value = _required_value(mapping, key, section)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Config key '{section}.{key}' must be a number")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"Config key '{section}.{key}' must be finite")
+    return result
 
 
 def _required_bool(mapping: dict[str, Any], key: str, section: str) -> bool:
@@ -207,8 +268,8 @@ def _required_float_list(
 ) -> list[float]:
     value = _required_value(mapping, key, section)
     if not isinstance(value, list) or not all(
-        isinstance(item, (int, float)) and not isinstance(item, bool)
+        isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item)
         for item in value
     ):
-        raise ValueError(f"Config key '{section}.{key}' must be a list of numbers")
+        raise ValueError(f"Config key '{section}.{key}' must be a list of finite numbers")
     return [float(item) for item in value]
