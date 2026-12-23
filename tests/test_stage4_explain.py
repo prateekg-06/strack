@@ -179,3 +179,37 @@ def test_unknown_reason_uses_checking_wording() -> None:
     )
 
     assert "We're checking the cause." in message
+
+
+def test_minor_speed_dips_do_not_trigger_traffic_or_breakdown() -> None:
+    slight_slowdown = explain(
+        _record(),
+        [],
+        _context(
+            observed_segment_speed_kmh=19.5,
+            train_median_segment_speed_kmh=20.0,
+            weather_code=2,
+        ),
+        CFG,
+    )
+    assert slight_slowdown.reason_code == "unknown"
+
+    slight_drop_before_offline = explain(
+        _record(data_state="offline"),
+        ["offline"],
+        _context(recent_speeds_kmh=(25.0, 24.5)),
+        CFG,
+    )
+    assert slight_drop_before_offline.reason_code == "unknown"
+    assert slight_drop_before_offline.action != "escalate"
+
+
+def test_explain_does_not_mutate_input_record() -> None:
+    original = _record(data_state="fresh", action="none")
+    result = explain(original, ["off_route"], _context(), CFG)
+
+    assert result is not original
+    assert original.signals == []
+    assert original.reason_code is None
+    assert original.reason_source == "none"
+    assert result.reason_code == "route_change"

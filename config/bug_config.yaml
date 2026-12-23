@@ -27,6 +27,8 @@ stage3:
   escalate_delay_min: 20
 stage4:
   safety_reasons: [breakdown_suspected, safety]
+  traffic_speed_ratio_max: 0.75      # observed must be <= 75% of train median
+  breakdown_min_speed_drop_kmh: 10.0 # minimum drop before silence to suspect breakdown
 external_context:
   weather_source: simulator_per_day_table
   traffic_source: observed_segment_speed_vs_historical_segment_median

@@ -43,6 +43,8 @@ class Stage3Config:
 @dataclass
 class Stage4Config:
     safety_reasons: list[str]
+    traffic_speed_ratio_max: float = 0.75
+    breakdown_min_speed_drop_kmh: float = 10.0
 
 
 @dataclass
@@ -112,8 +114,16 @@ def load_config(path: str | Path = "config/bug_config.yaml") -> BugConfig:
         escalate_delay_min=_required_int(stage3, "escalate_delay_min", "stage3"),
     )
     stage4_config = Stage4Config(
-        safety_reasons=_required_string_list(stage4, "safety_reasons", "stage4")
+        safety_reasons=_required_string_list(stage4, "safety_reasons", "stage4"),
+        traffic_speed_ratio_max=_required_float(stage4, "traffic_speed_ratio_max", "stage4"),
+        breakdown_min_speed_drop_kmh=_required_float(
+            stage4, "breakdown_min_speed_drop_kmh", "stage4"
+        ),
     )
+    if not 0.0 < stage4_config.traffic_speed_ratio_max < 1.0:
+        raise ValueError("stage4.traffic_speed_ratio_max must be between 0 and 1")
+    if stage4_config.breakdown_min_speed_drop_kmh <= 0.0:
+        raise ValueError("stage4.breakdown_min_speed_drop_kmh must be positive")
     stage5_config = Stage5Config(
         languages=_required_string_list(stage5, "languages", "stage5"),
         llm_enabled=_required_bool(stage5, "llm_enabled", "stage5"),
