@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from bug.config import load_config
 from bug.schema import Action, DataState, ParentContext, ReasonSource, StatusRecord
 from bug.stage5_communicate.qa import answer
 from bug.stage5_communicate.templates import render_template
@@ -246,6 +247,43 @@ def test_qa_uses_plain_template_when_verification_fails() -> None:
     record = _record()
 
     assert answer("When will it arrive?", record, TamperedClient(), CONTEXT_EN) == (
+        render_template(record, CONTEXT_EN)
+    )
+
+
+def test_qa_prompt_contains_only_status_record_and_handles_errors_and_flag() -> None:
+    captured: list[str] = []
+
+    class RecordingClient:
+        def generate(self, prompt: str) -> str:
+            captured.append(prompt)
+            return "The bus is running about 17 minutes late. Next update at 1:45 PM."
+
+    class FailingClient:
+        def generate(self, prompt: str) -> str:
+            raise RuntimeError("LLM unavailable")
+
+    record = _record()
+    cfg = load_config("config/bug_config.yaml")
+
+    # Disabled flag prevents calling the client.
+    assert not cfg.stage5.llm_enabled
+    assert answer("When?", record, RecordingClient(), CONTEXT_EN, cfg=cfg) == (
+        render_template(record, CONTEXT_EN)
+    )
+    assert captured == []
+
+    # Enabled flag calls the client with StatusRecord only (no child_id).
+    cfg.stage5.llm_enabled = True
+    safe_reply = answer("When?", record, RecordingClient(), CONTEXT_EN, cfg=cfg)
+    assert safe_reply == "The bus is running about 17 minutes late. Next update at 1:45 PM."
+    assert len(captured) == 1
+    assert "bus-1" in captured[0]
+    assert "stop-1" in captured[0]
+    assert "child-1" not in captured[0]
+
+    # LLM failure falls back cleanly to plain template.
+    assert answer("When?", record, FailingClient(), CONTEXT_EN, cfg=cfg) == (
         render_template(record, CONTEXT_EN)
     )
 
