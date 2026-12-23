@@ -4,6 +4,7 @@ pyarrow
 lightgbm
 scikit-learn
 pyyaml
+tzdata
 pydantic
 pytest
 pytest-cov
