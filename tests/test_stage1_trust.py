@@ -69,6 +69,7 @@ def test_speed_threshold(speed: float, expected_state: str) -> None:
     result = assess([_ping(0, speed_kmh=speed)], [ORIGIN], [ORIGIN], START, CFG)
 
     assert result.data_state == expected_state
+    assert ("jump" in result.signals) is (expected_state == "suspect")
     assert ("off_route" in result.signals) is False
 
 
@@ -226,3 +227,24 @@ def test_fresh_trailing_stationarity_does_not_make_bus_late_or_suspect() -> None
 
     assert result.data_state == "fresh"
     assert result.signals == ["long_stop"]
+
+
+def test_future_pings_are_ignored_and_cannot_produce_negative_offline_s() -> None:
+    future_only = assess([_ping(30)], [ORIGIN], [ORIGIN], START, CFG)
+    assert future_only.data_state == "offline"
+    assert future_only.offline_s is None
+
+    mixed = assess([_ping(0), _ping(30)], [ORIGIN], [ORIGIN], START + timedelta(seconds=10), CFG)
+    assert mixed.data_state == "fresh"
+    assert mixed.offline_s == 10
+    assert mixed.last_ping_ts == START
+
+
+def test_duplicate_timestamp_does_not_mask_jump_from_previous_ping() -> None:
+    jumped = (ORIGIN[0] + _latitude_offset(CFG.stage1.max_jump_m + 50), ORIGIN[1])
+    pings = [_ping(0), _ping(10, jumped), _ping(10, jumped)]
+
+    result = assess(pings, [], [], START + timedelta(seconds=10), CFG)
+
+    assert "jump" in result.signals
+    assert result.data_state == "suspect"

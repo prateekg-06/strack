@@ -101,11 +101,13 @@ def assess(
     if utc_now is None:
         raise ValueError("now must be timezone-aware (UTC)")
 
-    normalized: list[tuple[int, Ping]] = []
-    for index, ping in enumerate(pings):
+    deduped: dict[datetime, Ping] = {}
+    for ping in pings:
         ping_ts = require_utc(ping.ts, "Ping.ts")
         if ping_ts is None:
             raise ValueError("Ping.ts must be timezone-aware (UTC)")
+        if ping_ts > utc_now:
+            continue
         normalized_ping = Ping(
             bus_id=ping.bus_id,
             ts=ping_ts,
@@ -115,8 +117,10 @@ def assess(
             heading=ping.heading,
             accuracy_m=ping.accuracy_m,
         )
-        normalized.append((index, normalized_ping))
-    ordered = [ping for _, ping in sorted(normalized, key=lambda item: (item[1].ts, item[0]))]
+        existing = deduped.get(ping_ts)
+        if existing is None or normalized_ping.accuracy_m <= existing.accuracy_m:
+            deduped[ping_ts] = normalized_ping
+    ordered = [deduped[ts] for ts in sorted(deduped)]
 
     if not ordered:
         return TrustResult(
@@ -140,7 +144,10 @@ def assess(
         return TrustResult(None, "offline", signals, offline_s, last_ping_ts)
 
     previous = ordered[-2] if len(ordered) > 1 else None
-    suspect = latest.speed_kmh > cfg.stage1.max_speed_kmh
+    suspect = False
+    if latest.speed_kmh > cfg.stage1.max_speed_kmh:
+        signals.append("jump")
+        suspect = True
     if previous is not None:
         elapsed_s = (latest.ts - previous.ts).total_seconds()
         if elapsed_s > 0:
@@ -151,6 +158,7 @@ def assess(
             if (
                 jump_distance_m > cfg.stage1.max_jump_m
                 and implied_speed_kmh > cfg.stage1.max_speed_kmh
+                and "jump" not in signals
             ):
                 signals.append("jump")
                 suspect = True
